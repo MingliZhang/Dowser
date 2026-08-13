@@ -441,12 +441,18 @@ class QueueManager:
         if runtime.auto_retry:
             job.retry_at = time.time() + 5
 
-    def _schedule_retry(self, job: Job) -> None:
+    def _schedule_retry(self, job: Job, exc: Exception | None = None) -> None:
         """Arm an automatic retry; when that is not possible, move a stage back.
 
         Retrying and re-scanning are independent choices: turning off automatic
         retries means "do not hammer the same link", not "give up on the page".
         """
+        if isinstance(exc, downloader.PermanentDownloadError):
+            # The next attempt would run the identical command and fail the
+            # identical way, so counting down to it only delays the re-scan
+            # that might actually turn up a usable variant of the stream.
+            self._send_back_to_detection(job)
+            return
         if runtime.auto_retry and runtime.max_retries > 0:
             if job.retry_count < runtime.max_retries:
                 job.retry_at = time.time() + runtime.retry_delay
@@ -586,7 +592,7 @@ class QueueManager:
                 return
             job.status = JobStatus.ERROR
             job.message = str(exc)[:400] or exc.__class__.__name__
-            self._schedule_retry(job)
+            self._schedule_retry(job, exc)
         finally:
             job.finished_at = time.time()
             job.speed = job.eta = None

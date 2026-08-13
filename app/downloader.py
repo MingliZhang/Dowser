@@ -41,6 +41,48 @@ class DownloadError(RuntimeError):
     pass
 
 
+class PermanentDownloadError(DownloadError):
+    """A failure that will repeat identically no matter how often it is retried.
+
+    Most download failures are worth another go: expired links, flaky CDNs,
+    stalled sockets. A stream whose codecs simply cannot live in the requested
+    container is not one of them, so the queue skips the retry countdown rather
+    than burning the job's whole retry budget on the same command.
+    """
+
+
+#: Audio codecs the MP4 muxer has a tag for, verified against ffmpeg rather
+#: than assumed. Anything else has to be re-encoded on the way in, or ffmpeg
+#: refuses to write the header at all. Deliberately an allowlist: an unknown
+#: codec transcodes to something playable instead of failing the download
+#: outright, which is how `mp1` audio slipped through.
+#:
+#: `mp2` belongs here even though `mp1` does not — the muxer files Layer II
+#: under the MP3 tag, but has nothing for Layer I. Known rejects: vorbis,
+#: wmav2.
+MP4_AUDIO_CODECS = frozenset(
+    {"aac", "mp2", "mp3", "ac3", "eac3", "alac", "opus", "flac", "dts", "mp4als"}
+)
+
+
+def _mp4_can_copy(codec: str) -> bool:
+    # MOV/MP4 carries raw PCM in several widths; they share a naming prefix.
+    return codec in MP4_AUDIO_CODECS or codec.startswith("pcm_")
+
+#: ffmpeg's complaint when the muxer has no tag for a stream's codec. It shows
+#: up as a pair of lines — the muxer naming the codec, then the failed header
+#: write — and either half is enough to recognise it.
+_CONTAINER_CODEC_ERRORS = (
+    "could not find tag for codec",
+    "could not write header",
+)
+
+
+def _is_container_codec_error(detail: str) -> bool:
+    low = detail.lower()
+    return any(marker in low for marker in _CONTAINER_CODEC_ERRORS)
+
+
 async def run(job: Job, on_progress: ProgressFn) -> Path:
     """Download ``job`` into a temp file and return that path."""
     stream = job.stream
@@ -139,7 +181,9 @@ def _input_args(url: str, headers: dict[str, str]) -> list[str]:
     return args + ["-i", url]
 
 
-def _build_ffmpeg_command(stream: Stream, output: Path) -> list[str]:
+def _build_ffmpeg_command(
+    stream: Stream, output: Path, *, transcode_audio: bool = False
+) -> list[str]:
     cmd = [settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     cmd += _input_args(stream.url, stream.headers)
 
@@ -153,6 +197,11 @@ def _build_ffmpeg_command(stream: Stream, output: Path) -> list[str]:
         cmd += ["-map", "0:v:0?", "-map", "0:a:0?"]
 
     cmd += ["-c", "copy"]
+    if transcode_audio:
+        # Video is still copied; only the audio is re-encoded, so this stays
+        # nearly as fast as a straight remux. The later -c:a wins over the
+        # blanket -c copy above.
+        cmd += ["-c:a", "aac", "-b:a", "192k"]
     if stream.container == "mp4":
         # No explicit -bsf:a here on purpose. ffmpeg inserts aac_adtstoasc
         # itself when MPEG-TS audio needs rewriting for MP4, whereas forcing it
@@ -166,10 +215,62 @@ def _build_ffmpeg_command(stream: Stream, output: Path) -> list[str]:
 async def _run_ffmpeg(job: Job, temp_path: Path, on_progress: ProgressFn) -> Path:
     stream = job.stream
     duration = stream.duration
-    if not duration and not stream.is_live:
-        duration = await _probe_duration(stream)
+    need_duration = not duration and not stream.is_live
+    # Only the MP4 muxer is fussy enough about codecs to be worth a probe.
+    need_codec = stream.container == "mp4"
 
-    cmd = _build_ffmpeg_command(stream, temp_path)
+    probed: dict = {}
+    if need_duration or (need_codec and not stream.audio_url):
+        probed = await _probe(stream)
+    if need_duration:
+        duration = probed.get("duration")
+
+    transcode_audio = False
+    if need_codec:
+        if stream.audio_url:
+            # DASH carries audio on its own input, so that is the track whose
+            # codec has to fit the container.
+            probed = await _probe(stream, stream.audio_url)
+        codec = probed.get("audio_codec")
+        # An unidentified codec is left alone: a failed probe should not push a
+        # stream that would have copied fine into a needless re-encode.
+        transcode_audio = bool(codec) and not _mp4_can_copy(codec)
+
+    detail = await _ffmpeg_attempt(job, temp_path, on_progress, duration, transcode_audio)
+
+    if detail and not transcode_audio and _is_container_codec_error(detail):
+        # The probe did not catch it — no ffprobe on PATH, or a codec that only
+        # shows up once the first segments land. The muxer fails while writing
+        # the header, before any media is written, so a second run with the
+        # audio re-encoded costs about a second.
+        _cleanup(temp_path)
+        transcode_audio = True
+        detail = await _ffmpeg_attempt(job, temp_path, on_progress, duration, True)
+
+    if detail:
+        if _is_container_codec_error(detail):
+            raise PermanentDownloadError(
+                f"{stream.container} cannot hold this stream's codecs, and "
+                f"re-encoding the audio did not help: {detail}"[:400]
+            )
+        raise DownloadError(detail[:400])
+
+    if not temp_path.exists() or temp_path.stat().st_size == 0:
+        raise DownloadError("ffmpeg produced an empty file")
+
+    on_progress({"percent": 100.0, "downloaded_bytes": temp_path.stat().st_size})
+    return temp_path
+
+
+async def _ffmpeg_attempt(
+    job: Job,
+    temp_path: Path,
+    on_progress: ProgressFn,
+    duration: float | None,
+    transcode_audio: bool,
+) -> str | None:
+    """Run ffmpeg once. Returns None when it succeeded, else its error tail."""
+    cmd = _build_ffmpeg_command(job.stream, temp_path, transcode_audio=transcode_audio)
     process = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
@@ -191,14 +292,8 @@ async def _run_ffmpeg(job: Job, temp_path: Path, on_progress: ProgressFn) -> Pat
             await stderr_task
 
     if process.returncode != 0:
-        detail = " ".join(stderr_tail[-4:]).strip() or f"ffmpeg exited with {process.returncode}"
-        raise DownloadError(detail[:400])
-
-    if not temp_path.exists() or temp_path.stat().st_size == 0:
-        raise DownloadError("ffmpeg produced an empty file")
-
-    on_progress({"percent": 100.0, "downloaded_bytes": temp_path.stat().st_size})
-    return temp_path
+        return " ".join(stderr_tail[-4:]).strip() or f"ffmpeg exited with {process.returncode}"
+    return None
 
 
 async def _read_ffmpeg_progress(process, duration, temp_path, on_progress) -> None:
@@ -236,19 +331,26 @@ async def _read_ffmpeg_progress(process, duration, temp_path, on_progress) -> No
         fields.clear()
 
 
-async def _probe_duration(stream: Stream) -> float | None:
-    """Ask ffprobe how long the stream is, so progress can be a percentage."""
+async def _probe(stream: Stream, url: str | None = None) -> dict:
+    """Ask ffprobe about a stream: how long it is, and what its audio codec is.
+
+    Both answers come out of one call because they are needed at the same
+    moment and each costs a network round-trip to the CDN. Every field is
+    optional — a probe that fails leaves the caller on its previous defaults
+    rather than failing the download.
+    """
     if not shutil.which(settings.ffprobe):
-        return None
+        return {}
     clean = _clean_headers(stream.headers)
     user_agent = clean.pop("User-Agent", settings.user_agent)
     cmd = [
-        settings.ffprobe, "-v", "quiet", "-print_format", "json", "-show_format",
+        settings.ffprobe, "-v", "quiet", "-print_format", "json",
+        "-show_format", "-show_streams", "-select_streams", "a:0",
         "-user_agent", user_agent,
     ]
     if header_blob := "".join(f"{k}: {v}\r\n" for k, v in clean.items()):
         cmd += ["-headers", header_blob]
-    cmd += ["-i", stream.url]
+    cmd += ["-i", url or stream.url]
 
     try:
         process = await asyncio.create_subprocess_exec(
@@ -256,9 +358,19 @@ async def _probe_duration(stream: Stream) -> float | None:
         )
         stdout, _ = await asyncio.wait_for(process.communicate(), timeout=45)
         payload = json.loads(stdout or b"{}")
-        return float(payload.get("format", {}).get("duration") or 0) or None
     except (TimeoutError, ValueError, json.JSONDecodeError, OSError):
-        return None
+        return {}
+
+    result: dict = {}
+    with contextlib.suppress(TypeError, ValueError):
+        result["duration"] = float(payload.get("format", {}).get("duration") or 0) or None
+    # -select_streams a:0 means this list holds the first audio track, if any.
+    # A video-only stream leaves the codec unset, which is not an error.
+    for entry in payload.get("streams") or []:
+        if codec := entry.get("codec_name"):
+            result["audio_codec"] = str(codec).lower()
+            break
+    return result
 
 
 # --- yt-dlp ------------------------------------------------------------------
