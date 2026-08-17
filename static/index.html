@@ -16,8 +16,18 @@
         <p class="tagline">Loads the page, watches what it streams, downloads it with ffmpeg.</p>
       </div>
     </div>
-    <div class="pills" id="capabilities"></div>
+    <div class="topbar-right">
+      <div class="pills" id="capabilities"></div>
+      <button id="restart" class="ghost tiny" hidden>Restart server</button>
+    </div>
   </header>
+
+  <div id="restart-veil" class="veil" hidden>
+    <div class="veil-card">
+      <h2>Restarting…</h2>
+      <p id="restart-note">Waiting for Dowser to come back up.</p>
+    </div>
+  </div>
 
   <main>
     <section class="panel input-panel">

@@ -76,7 +76,19 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .logo { font-size: 26px; }
 .tagline { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
 
-.pills { display: flex; gap: 8px; flex-wrap: wrap; }
+/* Keeps the restart button beside the capability pills. Without this the
+   button becomes its own flex line and lands orphaned at the far left as soon
+   as a long download path makes the pills wrap. */
+.topbar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.pills { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .pill {
   font-size: 12px;
   padding: 4px 10px;
@@ -87,6 +99,37 @@ input[type="checkbox"] { accent-color: var(--accent); }
 }
 .pill.on { color: var(--ok); border-color: #1f4d2b; background: #10261a; }
 .pill.off { color: var(--error); border-color: #4d2222; background: #261414; }
+
+/* Destructive enough to want a warmer hover than the other ghost buttons. */
+#restart:hover:not(:disabled) {
+  color: var(--warn);
+  border-color: #4d3f1f;
+  background: #261f10;
+}
+
+/* Shown while the server is down, so the stale page cannot be clicked. */
+.veil {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(14, 17, 22, .82);
+  backdrop-filter: blur(2px);
+}
+.veil[hidden] { display: none; }
+.veil-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 22px 26px;
+  text-align: center;
+  max-width: 420px;
+}
+.veil-card p { margin: 8px 0 0; color: var(--muted); font-size: 13.5px; }
+.veil-card.bad h2 { color: var(--error); }
 
 main {
   max-width: 1080px;

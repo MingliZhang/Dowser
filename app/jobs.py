@@ -22,6 +22,12 @@ WATCHDOG_INTERVAL = 2.0
 #: Progress ticks arrive ~4x a second; persisting every one of them would write
 #: to disk all day on a long-running server. State is checkpointed instead.
 SAVE_INTERVAL = 5.0
+#: Download slots handed back to detection while a scan is actually running.
+#: A browser scan is the most expensive thing here — Chromium plus a page load
+#: — and it competes with ffmpeg for the same cores, so on a small box a full
+#: download queue can starve it into a timeout. One slot per running scan, and
+#: never more than this, which still leaves most of the queue downloading.
+DETECT_HEADROOM = 2
 
 
 class DynamicLimiter:
@@ -85,6 +91,9 @@ class QueueManager:
         #: separate from the download limit and adjustable.
         self._detect_limiter: DynamicLimiter | None = None
         self._limiter: DynamicLimiter | None = None
+        #: Scans currently in the browser, not merely queued. Drives the
+        #: download limit down while they run — see _download_limit.
+        self._scanning = 0
         #: Jobs the watchdog killed, so _process can tell them from user cancels.
         self._stalled: set[str] = set()
         #: Set during shutdown so an interrupted download is not mistaken for
@@ -140,11 +149,26 @@ class QueueManager:
 
     def apply_settings(self) -> None:
         """Called after the settings change so live knobs take effect at once."""
-        if self._limiter:
-            self._limiter.set_limit(runtime.max_concurrent)
+        self._apply_download_limit()
         if self._detect_limiter:
             self._detect_limiter.set_limit(runtime.detect_concurrency)
         self._notify()
+
+    def _download_limit(self) -> int:
+        """How many downloads may run right now, given what else is happening.
+
+        Lowering this never interrupts a download that has already started —
+        the limiter only gates new ones — so the queue drains to the smaller
+        number on its own and refills once the scan is done.
+        """
+        configured = runtime.max_concurrent
+        if not self._scanning:
+            return configured
+        return max(1, configured - min(self._scanning, DETECT_HEADROOM))
+
+    def _apply_download_limit(self) -> None:
+        if self._limiter:
+            self._limiter.set_limit(self._download_limit())
 
     # --- public API ----------------------------------------------------------
 
@@ -221,7 +245,11 @@ class QueueManager:
         entry = self.detections[url]
         assert self._detect_limiter is not None
         await self._detect_limiter.acquire()
+        self._scanning += 1
         try:
+            # Take the headroom before the scan starts, not after, or a queue
+            # that is already saturated keeps every core busy for its duration.
+            self._apply_download_limit()
             entry["status"] = "running"
             self._notify()
             try:
@@ -246,6 +274,8 @@ class QueueManager:
             )
             self._notify()
         finally:
+            self._scanning -= 1
+            self._apply_download_limit()
             self._detect_limiter.release()
 
     def forget_detection(self, url: str) -> bool:
@@ -332,6 +362,11 @@ class QueueManager:
                 "ffmpeg": settings.ffmpeg_available,
                 **runtime.public(),
             },
+            # The limit actually in force, which dips below the configured one
+            # while a scan is running. Sent so the queue can say why it is not
+            # starting anything rather than looking stuck.
+            "download_limit": self._download_limit(),
+            "scanning": self._scanning,
             "now": time.time(),
         }
 

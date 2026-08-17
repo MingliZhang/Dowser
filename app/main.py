@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
+import signal
 import subprocess
 import sys
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -21,6 +24,11 @@ from .models import DownloadRequest
 from .settings_store import download_dir, runtime
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+#: Identifies this particular process. The restart button polls for it to
+#: change, which is the only reliable way to tell "the server came back" from
+#: "the old server had not died yet when we asked".
+BOOT_ID = uuid.uuid4().hex[:12]
 
 
 @asynccontextmanager
@@ -88,7 +96,68 @@ async def health() -> dict:
         "active": active,
         "ffmpeg": settings.ffmpeg_available,
         "sniffer": settings.playwright_available,
+        "supervisor": _supervisor(),
+        "boot_id": BOOT_ID,
     }
+
+
+def _supervisor() -> str | None:
+    """Name the process manager that would start us again after a clean exit.
+
+    A restart button that turns out to be a stop button is worse than no button
+    at all, so this reports only what it can find real evidence of, and the UI
+    stays disabled when that is nothing.
+    """
+    if os.environ.get("INVOCATION_ID"):
+        return "systemd"       # set per-invocation for every systemd service
+    if os.environ.get("SUPERVISOR_ENABLED"):
+        return "supervisor"    # set by supervisord for its children
+    if os.getpid() == 1 and Path("/.dockerenv").exists():
+        # PID 1 in a container: exiting stops the container, and whether it
+        # comes back is up to a restart policy we cannot read from in here.
+        # The shipped compose file sets one; `docker run` without --restart
+        # does not, hence the hedge in the message below.
+        return "container"
+    return None
+
+
+#: Held so the restart task cannot be garbage-collected before it fires.
+_restart_task: asyncio.Task | None = None
+
+
+@app.post("/api/restart")
+async def restart() -> dict:
+    """Exit cleanly so the process manager brings up a fresh copy.
+
+    Deliberately not a self-exec: handing the process back to systemd is the
+    only restart that also clears whatever leaked into the old one, which is
+    usually the reason for reaching for the button.
+    """
+    supervisor = _supervisor()
+    if not supervisor:
+        raise HTTPException(
+            409,
+            "Nothing here would start Dowser again — it is not running under "
+            "systemd, supervisor, or as a container's main process. Restart it "
+            "the way you started it.",
+        )
+
+    active = sum(1 for job in queue.jobs.values() if job.status.value == "running")
+
+    async def _exit_soon() -> None:
+        # Long enough for the response above to reach the browser, so the page
+        # can switch to waiting for the server instead of reporting a failed
+        # request when the socket dies mid-flight.
+        await asyncio.sleep(0.4)
+        # SIGINT rather than sys.exit(): uvicorn turns it into a graceful
+        # shutdown, which runs the lifespan teardown — ffmpeg children killed,
+        # in-flight jobs marked interrupted and re-armed to resume. It is also
+        # what KillSignal=SIGINT in the systemd unit already sends.
+        os.kill(os.getpid(), signal.SIGINT)
+
+    global _restart_task
+    _restart_task = asyncio.create_task(_exit_soon())
+    return {"status": "restarting", "supervisor": supervisor, "interrupted": active}
 
 
 @app.get("/api/settings")

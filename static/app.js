@@ -116,6 +116,10 @@ const cardKeys = new Map();       // url -> signature of the last render
 const jobNodes = new Map();       // jobId -> element
 /** Detections from the last snapshot, so batch actions know what is on screen. */
 let lastDetections = [];
+/** Jobs from the last snapshot, so the restart prompt can count what is running. */
+let lastJobs = [];
+/** Download slots in force right now — below the setting while a scan runs. */
+let downloadLimit = 0;
 let serverSettings = {};
 /** Server clock from the last snapshot — retry countdowns use it, not ours. */
 let serverNow = Date.now() / 1000;
@@ -165,8 +169,10 @@ function render(state) {
   serverNow = state.now || Date.now() / 1000;
   renderCapabilities(serverSettings);
   renderSettings(serverSettings.schema, serverSettings.values);
+  downloadLimit = state.download_limit || 0;
   renderDetections(state.detections || []);
-  renderJobs(state.jobs || []);
+  lastJobs = state.jobs || [];
+  renderJobs(lastJobs);
 }
 
 /* ---------------------------------------------------------------- settings */
@@ -672,8 +678,14 @@ function updatePreview(card, detection, state) {
 function renderJobs(jobs) {
   const container = $('#queue');
   const active = jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
+  const configured = serverSettings.values?.max_concurrent;
+  // While a scan runs, fewer downloads start than the setting allows. Say so,
+  // or a queue sitting at one download looks like it has wedged.
+  const held = configured && downloadLimit ? configured - downloadLimit : 0;
+  const heldNote = held > 0
+    ? ` · ${downloadLimit} at a time while scanning (of ${configured})` : '';
   $('#queue-count').textContent = jobs.length
-    ? `${jobs.length} total${active ? ` · ${active} active` : ''}` : '';
+    ? `${jobs.length} total${active ? ` · ${active} active` : ''}${heldNote}` : '';
 
   if (!jobs.length) {
     container.innerHTML = '<div class="empty">Nothing queued yet — detect a page above to get started.</div>';
@@ -860,4 +872,93 @@ $('#clear-detections').addEventListener('click', async () => {
   await api('/api/detections', { method: 'DELETE' }).catch((e) => toast(e.message, true));
 });
 
+/* ----------------------------------------------------------- restart button */
+
+/** Identifies the process we are talking to; a new one means it came back. */
+let bootId = null;
+
+const SUPERVISOR_LABEL = {
+  systemd: 'systemd will start it again',
+  supervisor: 'supervisord will start it again',
+  container: "the container restarts if it was given a restart policy",
+};
+
+async function initRestartButton() {
+  const button = $('#restart');
+  let health;
+  try {
+    health = await api('/api/health');
+  } catch (_) {
+    return;  // Offline at load; leave the button hidden rather than guessing.
+  }
+  bootId = health.boot_id;
+  button.hidden = false;
+
+  if (!health.supervisor) {
+    button.disabled = true;
+    button.title =
+      'Nothing here would start Dowser again — it is not running under systemd, '
+      + 'supervisor, or as a container’s main process.';
+    return;
+  }
+  button.title = `Restart Dowser (${SUPERVISOR_LABEL[health.supervisor] || health.supervisor})`;
+}
+
+/** Poll until a *different* process answers, so we never reload onto the old one. */
+async function waitForRestart(previousBootId) {
+  const note = $('#restart-note');
+  const deadline = Date.now() + 90_000;
+
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 700));
+    try {
+      const health = await api('/api/health');
+      if (health.boot_id && health.boot_id !== previousBootId) {
+        note.textContent = 'Back up — reloading.';
+        // The queue's own beforeunload guard must not interrupt this reload;
+        // settings were saved or discarded before we ever got here.
+        pendingSettings.clear();
+        location.reload();
+        return;
+      }
+    } catch (_) {
+      note.textContent = 'Server is down. Waiting for it to come back…';
+    }
+  }
+
+  $('#restart-veil').querySelector('.veil-card').classList.add('bad');
+  $('#restart-veil').querySelector('h2').textContent = 'It has not come back';
+  note.innerHTML =
+    'Dowser did not answer within 90 seconds. Check it on the server with '
+    + '<code>systemctl status dowser</code>, then reload this page.';
+}
+
+$('#restart').addEventListener('click', async () => {
+  const running = lastJobs.filter((job) => job.status === 'running').length;
+  const warnings = [];
+  if (running) {
+    warnings.push(
+      `${running} download${running === 1 ? '' : 's'} in progress will be stopped `
+      + 'and picked up again when it returns.');
+  }
+  if (pendingSettings.size) {
+    warnings.push('You have unsaved settings changes, which will be lost.');
+  }
+  if (!confirm(['Restart Dowser?', ...warnings].join('\n\n'))) return;
+
+  try {
+    const result = await api('/api/restart', { method: 'POST' });
+    $('#restart-veil').hidden = false;
+    if (result.interrupted) {
+      $('#restart-note').textContent =
+        `Stopping ${result.interrupted} download${result.interrupted === 1 ? '' : 's'} `
+        + 'and waiting for Dowser to come back up.';
+    }
+    waitForRestart(bootId);
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
+
 connect();
+initRestartButton();
