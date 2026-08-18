@@ -76,14 +76,41 @@ function applyFilters(title, raw) {
   return text;
 }
 
+/**
+ * Mirrors _TAB_SUFFIX in app/naming.py: the site name a browser tacks onto the
+ * tab title. The server already strips this when naming the file, so stripping
+ * it here too is what keeps the box honest about what will be saved.
+ *
+ * Must run before the illegal-character pass below, which would otherwise turn
+ * the "|" in "Title | Vimeo" into a space and leave nothing for it to match.
+ */
+const TAB_SUFFIX =
+  /\s*[|\-–—·•]\s*(YouTube|Vimeo|Dailymotion|Twitch|Facebook|X|Twitter|TikTok|Bilibili)\s*$/i;
+const stripSiteSuffix = (text) => (text || '').replace(TAB_SUFFIX, '');
+
 const sanitize = (title) =>
-  (title || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').replace(/^[\s.]+|[\s.]+$/g, '')
+  stripSiteSuffix((title || '').trim())
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').replace(/^[\s.]+|[\s.]+$/g, '')
     .slice(0, 150) || 'video';
 
+/** Whichever filter text is in force — unsaved edits included, so the boxes
+ *  and the preview react while the patterns are still being typed. */
+const activeFilters = () =>
+  pendingSettings.get('title_filters') ?? serverSettings.values?.title_filters;
+
 /** The filename a title will actually produce, filters included. */
-const finalStem = (title) =>
-  sanitize(applyFilters(title, pendingSettings.get('title_filters')
-    ?? serverSettings.values?.title_filters));
+const finalStem = (title) => sanitize(applyFilters(title, activeFilters()));
+
+/**
+ * A detected title with the filters and the site suffix already taken out,
+ * ready to be shown in an editable box. Stops short of the rest of sanitize():
+ * the box holds a title, not a filename, so a colon or a slash stays visible
+ * and readable while it is being edited. Removing a pattern leaves the gap
+ * behind it, hence the tidy-up.
+ */
+const cleanTitle = (title) =>
+  stripSiteSuffix(applyFilters(title || '', activeFilters()).trim())
+    .replace(/\s+/g, ' ').trim();
 
 let toastTimer;
 function toast(message, bad = false) {
@@ -132,9 +159,12 @@ let serverNow = Date.now() / 1000;
 
 function localFor(url, detection) {
   let entry = local.get(url);
+  // Cleaned as soon as the scan lands, so what sits in the box is what the
+  // file will be called — no waiting for the download to start to find out.
+  const cleaned = cleanTitle(detection.title);
   if (!entry) {
     entry = {
-      title: detection.title || '',
+      title: cleaned,
       selected: new Set(),
       touchedTitle: false,
       // Once someone has chosen, an empty selection is a choice, not a blank slate.
@@ -142,8 +172,10 @@ function localFor(url, detection) {
     };
     local.set(url, entry);
   }
-  if (!entry.touchedTitle && detection.title && entry.title !== detection.title) {
-    entry.title = detection.title;
+  // Re-derive while untouched: a later scan, or a change to the filters, should
+  // be reflected. Once it has been edited by hand, it is theirs.
+  if (!entry.touchedTitle && cleaned && entry.title !== cleaned) {
+    entry.title = cleaned;
   }
   return entry;
 }
@@ -272,6 +304,7 @@ function noteChange(input) {
   if (String(value) === String(saved)) pendingSettings.delete(key);
   else pendingSettings.set(key, value);
   refreshSettingsButtons();
+  if (key === 'title_filters') refreshTitleBoxes();
 }
 
 function refreshSettingsButtons() {
@@ -356,6 +389,7 @@ async function saveSettings() {
       if (input.type === 'checkbox') input.checked = Boolean(stored);
       else input.value = stored;
     });
+    refreshTitleBoxes();
     flashSaved(`Saved ${count} setting${count > 1 ? 's' : ''}`);
   } catch (error) {
     // Nothing was stored, so hold on to the edits for another attempt.
@@ -369,6 +403,7 @@ function discardSettings() {
   pendingSettings.clear();
   renderSettings(serverSettings.schema, serverSettings.values);
   refreshSettingsButtons();
+  refreshTitleBoxes();
 }
 
 let savedTimer;
@@ -429,7 +464,10 @@ function renderDetections(allDetections) {
         const fresh = buildCard(detection);
         if (card) card.replaceWith(fresh); else container.appendChild(fresh);
         cardKeys.set(detection.url, signature);
+        card = fresh;
       }
+
+      syncTitleBox(card, detection);
     });
 
   container.querySelectorAll('[data-url]').forEach((node) => {
@@ -440,6 +478,30 @@ function renderDetections(allDetections) {
   });
 
   refreshBatchButton();
+}
+
+/**
+ * Put the freshly cleaned title into a card's box, in place.
+ *
+ * In place rather than by rebuilding the card: state arrives several times a
+ * second, and replacing the node would take the cursor out of whatever is
+ * being typed. A box that has been edited by hand is left alone.
+ */
+function syncTitleBox(card, detection) {
+  const state = localFor(detection.url, detection);
+  const input = card && card.querySelector('.title-input');
+  if (!input || state.touchedTitle || input.value === state.title) return;
+  input.value = state.title;
+  updatePreview(card, detection, state);
+}
+
+/** Re-clean every untouched box — the filters themselves have changed. */
+function refreshTitleBoxes() {
+  const container = $('#detections');
+  if (!container) return;
+  lastDetections.forEach((detection) => {
+    syncTitleBox(container.querySelector(`[data-url="${CSS.escape(detection.url)}"]`), detection);
+  });
 }
 
 function buildCard(detection) {
@@ -457,7 +519,7 @@ function buildCard(detection) {
   card.innerHTML = `
     <div class="card-head">
       <div class="card-title">
-        <input type="text" class="title-input" value="${esc(state.title || detection.title || '')}"
+        <input type="text" class="title-input" value="${esc(state.title || cleanTitle(detection.title))}"
                placeholder="File name (from the page title)" />
         <a class="card-url" href="${esc(detection.url)}" target="_blank" rel="noreferrer">${esc(detection.url)}</a>
       </div>
