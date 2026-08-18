@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 from collections.abc import Callable
 from pathlib import Path
 
@@ -451,6 +452,34 @@ async def _run_ytdlp(job: Job, temp_path: Path, on_progress: ProgressFn) -> Path
 
 #: job id -> live subprocess, so cancellation can reach it.
 job_process: dict[str, asyncio.subprocess.Process] = {}
+
+
+def _signal_job(job_id: str, signum) -> bool:
+    """Send a signal to a job's media process. True if one was there to get it."""
+    process = job_process.get(job_id)
+    if process is None or signum is None or process.returncode is not None:
+        return False
+    try:
+        process.send_signal(signum)
+    except (ProcessLookupError, OSError, ValueError):
+        return False
+    return True
+
+
+def suspend(job_id: str) -> bool:
+    """Freeze a download mid-transfer.
+
+    SIGSTOP rather than a kill because nothing here can resume a partial
+    download — cancelling to free a core would throw away everything fetched so
+    far. The socket stays open but unread, so a strict origin may drop it; the
+    reconnect options in FFMPEG_NET_OPTS are what recover from that. yt-dlp
+    jobs stop the yt-dlp process, not any ffmpeg it has spawned underneath.
+    """
+    return _signal_job(job_id, getattr(signal, "SIGSTOP", None))
+
+
+def resume(job_id: str) -> bool:
+    return _signal_job(job_id, getattr(signal, "SIGCONT", None))
 
 
 async def _terminate(process) -> None:

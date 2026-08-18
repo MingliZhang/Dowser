@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import cpu, downloader, naming, verify
+from . import cpu, downloader, load, naming, verify
 from .config import settings
 from .models import DownloadItem, Job, JobStatus
 from .settings_store import download_dir, runtime, temp_dir
@@ -34,6 +34,17 @@ DETECT_HEADROOM = 2
 #: core to itself with room left over for the downloads already running.
 DOWNLOADS_PER_CPU = 1.0
 CPUS_PER_SCAN = 2.0
+#: CPU contention, as reported by load.sample(), above which the machine is
+#: judged to be losing time to competition rather than merely being busy. PSI
+#: counts the share of wall time something sat waiting for a core, so a quarter
+#: is already a lot; a tenth is the "recovered" mark.
+PRESSURE_HIGH = 0.25
+PRESSURE_LOW = 0.10
+#: Watchdog ticks the pressure must hold before a slot is shed or handed back.
+#: Quick to back off and slow to return, so a burst of contention does not set
+#: off an oscillation between the two.
+PRESSURE_TICKS_HOT = 3
+PRESSURE_TICKS_COOL = 8
 
 
 class DynamicLimiter:
@@ -100,6 +111,16 @@ class QueueManager:
         #: Scans currently in the browser, not merely queued. Drives the
         #: download limit down while they run — see _download_limit.
         self._scanning = 0
+        #: Download slots given up because the machine is thrashing, and the
+        #: run of watchdog ticks that has argued for changing that. See
+        #: _track_pressure.
+        self._shed = 0
+        self._hot_ticks = 0
+        self._cool_ticks = 0
+        self._pressure = 0.0
+        self._pressure_source = "unsampled"
+        #: Downloads frozen with SIGSTOP so a scan can have the machine.
+        self._paused: set[str] = set()
         #: Jobs the watchdog killed, so _process can tell them from user cancels.
         self._stalled: set[str] = set()
         #: Set during shutdown so an interrupted download is not mistaken for
@@ -159,6 +180,13 @@ class QueueManager:
 
     def apply_settings(self) -> None:
         """Called after the settings change so live knobs take effect at once."""
+        if not runtime.pause_for_scans and self._paused:
+            # Switched off mid-scan; leaving them stopped would strand them.
+            for job_id in list(self._paused):
+                downloader.resume(job_id)
+                self._paused.discard(job_id)
+                if job := self.jobs.get(job_id):
+                    job.last_progress_at = time.time()
         self._apply_limits()
         self._notify()
 
@@ -183,6 +211,8 @@ class QueueManager:
             configured = min(configured, self._cpu_ceilings()[0])
         if self._scanning:
             configured -= min(self._scanning, DETECT_HEADROOM)
+        # What sustained contention has taken away on top of all that.
+        configured -= self._shed
         return max(1, configured)
 
     def _detect_limit(self) -> int:
@@ -190,6 +220,83 @@ class QueueManager:
         if runtime.cpu_aware:
             configured = min(configured, self._cpu_ceilings()[1])
         return max(1, configured)
+
+    def _pause_for_scan(self) -> None:
+        """Freeze running downloads so a browser scan gets the cores.
+
+        Lowering the download limit only stops *new* downloads starting, which
+        does nothing for a scan queued behind two that are already running. On
+        a small box that is exactly when detection times out, so the running
+        ones are suspended outright and resumed the moment scanning is done.
+
+        Only jobs with a media process are affected. A plain HTTP download has
+        no child to stop, and needs none: it is pure I/O and not what is
+        competing with the browser for cores.
+        """
+        if not runtime.pause_for_scans:
+            return
+        for job in self.jobs.values():
+            if job.status != JobStatus.RUNNING or job.id in self._paused:
+                continue
+            if downloader.suspend(job.id):
+                self._paused.add(job.id)
+                job.message = "Paused while scanning"
+
+    def _resume_after_scan(self) -> None:
+        if self._scanning or not self._paused:
+            return
+        for job_id in list(self._paused):
+            downloader.resume(job_id)
+            self._paused.discard(job_id)
+            if job := self.jobs.get(job_id):
+                # A fresh stall window: it has been deliberately still, and the
+                # socket may need a reconnect before bytes move again.
+                job.last_progress_at = time.time()
+                job.message = "Resuming"
+
+    def _track_pressure(self) -> bool:
+        """Shed or restore a download slot when contention persists.
+
+        Utilisation is not the trigger — a saturated machine that is keeping up
+        is fine. This reacts to time actually lost waiting for a core, and only
+        after it has held for several ticks, because a single scan or the tail
+        of a transcode will spike it briefly.
+
+        Only ever moves by one slot at a time. Overshooting into a stall is far
+        worse than taking a few more seconds to settle.
+        """
+        cpus = cpu.available()
+        self._pressure, self._pressure_source = load.sample(cpus)
+        if self._pressure_source == "unavailable" or not runtime.cpu_aware:
+            # Nothing to measure, or the operator asked for their exact numbers.
+            if self._shed:
+                self._shed = 0
+                return True
+            return False
+
+        if self._pressure >= PRESSURE_HIGH:
+            self._hot_ticks += 1
+            self._cool_ticks = 0
+        elif self._pressure <= PRESSURE_LOW:
+            self._cool_ticks += 1
+            self._hot_ticks = 0
+        else:
+            # In between: hold whatever we settled on rather than drifting.
+            self._hot_ticks = self._cool_ticks = 0
+            return False
+
+        # Never shed so far that the queue cannot run a single download; that
+        # would stop the machine recovering rather than help it.
+        headroom = max(0, self._download_limit() - 1)
+        if self._hot_ticks >= PRESSURE_TICKS_HOT and headroom > 0:
+            self._hot_ticks = 0
+            self._shed += 1
+            return True
+        if self._cool_ticks >= PRESSURE_TICKS_COOL and self._shed > 0:
+            self._cool_ticks = 0
+            self._shed -= 1
+            return True
+        return False
 
     def _apply_limits(self) -> None:
         if self._limiter:
@@ -273,6 +380,7 @@ class QueueManager:
         assert self._detect_limiter is not None
         await self._detect_limiter.acquire()
         self._scanning += 1
+        self._pause_for_scan()
         try:
             # Take the headroom before the scan starts, not after, or a queue
             # that is already saturated keeps every core busy for its duration.
@@ -302,6 +410,7 @@ class QueueManager:
             self._notify()
         finally:
             self._scanning -= 1
+            self._resume_after_scan()
             self._apply_limits()
             self._detect_limiter.release()
 
@@ -396,6 +505,10 @@ class QueueManager:
             "detect_limit": self._detect_limit(),
             "scanning": self._scanning,
             "cpus": round(cpu.available(), 2),
+            "pressure": round(self._pressure, 3),
+            "pressure_source": self._pressure_source,
+            "shed": self._shed,
+            "paused": len(self._paused),
             "now": time.time(),
         }
 
@@ -467,6 +580,8 @@ class QueueManager:
                 for job in list(self.jobs.values()):
                     if job.status != JobStatus.RUNNING or job.id in self._stalled:
                         continue
+                    if job.id in self._paused:
+                        continue  # standing still on purpose, not stuck
                     reference = job.last_progress_at or job.started_at
                     if reference and now - reference > timeout:
                         self._stalled.add(job.id)
@@ -482,6 +597,12 @@ class QueueManager:
                         f"Automatic retry {job.retry_count} of {runtime.max_retries}...",
                     )
                     changed = True
+
+            # Back off while the machine is losing time to contention, and
+            # creep back up once it is not. Cheap: a couple of small reads.
+            if self._track_pressure():
+                self._apply_limits()
+                changed = True
 
             # Hand back the browser's memory once scanning has finished.
             with contextlib.suppress(Exception):

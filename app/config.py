@@ -49,6 +49,9 @@ class Settings:
     #: Keep the concurrency settings under what the current CPU allocation can
     #: carry. On by default: the numbers above are ceilings, never targets.
     cpu_aware: bool = field(default_factory=lambda: _env_bool("CPU_AWARE", True))
+    #: Freeze running downloads while a page is being scanned. Off by default:
+    #: it trades a risk to in-flight transfers for scans that finish on time.
+    pause_for_scans: bool = field(default_factory=lambda: _env_bool("PAUSE_FOR_SCANS", False))
 
     #: Seconds a running download may make no progress before it counts as stuck.
     stall_timeout: int = field(default_factory=lambda: _env_int("STALL_TIMEOUT", 90))

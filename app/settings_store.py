@@ -178,6 +178,22 @@ def _schema() -> tuple[Knob, ...]:
             ),
         ),
         Knob(
+            key="pause_for_scans",
+            label="Pause downloads while scanning",
+            kind="bool",
+            default=settings.pause_for_scans,
+            group="Detection",
+            help=(
+                "Freeze running downloads for the length of a page scan, so the "
+                "browser gets the machine. Fixes scans timing out on a small "
+                "box, where holding back new downloads is not enough because "
+                "the running ones already have the cores. The risk: a frozen "
+                "download stops reading its socket, and a strict server may "
+                "close the connection — ffmpeg reconnects, but a transfer can "
+                "be lost. Leave off unless scans are actually timing out."
+            ),
+        ),
+        Knob(
             key="detect_concurrency",
             label="Pages scanned at once",
             kind="int",

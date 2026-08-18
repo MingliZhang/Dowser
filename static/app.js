@@ -123,6 +123,9 @@ let downloadLimit = 0;
 /** Scans in the browser right now, and the CPUs this server can actually use. */
 let scanning = 0;
 let cpuCount = 0;
+/** Slots given up to CPU contention, and downloads frozen for a scan. */
+let shed = 0;
+let pausedCount = 0;
 let serverSettings = {};
 /** Server clock from the last snapshot — retry countdowns use it, not ours. */
 let serverNow = Date.now() / 1000;
@@ -175,6 +178,8 @@ function render(state) {
   downloadLimit = state.download_limit || 0;
   scanning = state.scanning || 0;
   cpuCount = state.cpus || 0;
+  shed = state.shed || 0;
+  pausedCount = state.paused || 0;
   renderDetections(state.detections || []);
   lastJobs = state.jobs || [];
   renderJobs(lastJobs);
@@ -688,11 +693,18 @@ function renderJobs(jobs) {
   // on a machine with too few cores for it. Say which, or a queue sitting at
   // one download looks like it has wedged.
   const held = configured && downloadLimit ? configured - downloadLimit : 0;
-  const why = scanning ? 'while scanning' : `on ${cpuCount} CPU${cpuCount === 1 ? '' : 's'}`;
+  // Most specific reason first: a scan in progress explains it better than the
+  // core count, and contention explains it better than either.
+  let why;
+  if (shed) why = 'while the CPU is saturated';
+  else if (scanning) why = 'while scanning';
+  else why = `on ${cpuCount} CPU${cpuCount === 1 ? '' : 's'}`;
   const heldNote = held > 0
     ? ` · ${downloadLimit} at a time ${why} (of ${configured})` : '';
+  const pausedNote = pausedCount
+    ? ` · ${pausedCount} paused for a scan` : '';
   $('#queue-count').textContent = jobs.length
-    ? `${jobs.length} total${active ? ` · ${active} active` : ''}${heldNote}` : '';
+    ? `${jobs.length} total${active ? ` · ${active} active` : ''}${heldNote}${pausedNote}` : '';
 
   if (!jobs.length) {
     container.innerHTML = '<div class="empty">Nothing queued yet — detect a page above to get started.</div>';
