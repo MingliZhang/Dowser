@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import downloader, naming, verify
+from . import cpu, downloader, naming, verify
 from .config import settings
 from .models import DownloadItem, Job, JobStatus
 from .settings_store import download_dir, runtime, temp_dir
@@ -28,6 +28,12 @@ SAVE_INTERVAL = 5.0
 #: download queue can starve it into a timeout. One slot per running scan, and
 #: never more than this, which still leaves most of the queue downloading.
 DETECT_HEADROOM = 2
+#: What one effective core is assumed to carry. A download is mostly ffmpeg
+#: moving bytes between sockets and disk, so a core each keeps them honest even
+#: when one is re-encoding audio; a scan drives an entire Chromium and wants a
+#: core to itself with room left over for the downloads already running.
+DOWNLOADS_PER_CPU = 1.0
+CPUS_PER_SCAN = 2.0
 
 
 class DynamicLimiter:
@@ -108,6 +114,10 @@ class QueueManager:
         self._sweep_orphaned_partials()
         self._limiter = DynamicLimiter(runtime.max_concurrent)
         self._detect_limiter = DynamicLimiter(runtime.detect_concurrency)
+        # Size both to the machine before any work is accepted. CPU is read
+        # once, here — a container resized under a running server needs a
+        # restart to be noticed, which is the rare case.
+        self._apply_limits()
         for _ in range(WORKER_POOL):
             self._workers.append(asyncio.create_task(self._worker()))
         self._flusher = asyncio.create_task(self._flush_loop())
@@ -149,26 +159,43 @@ class QueueManager:
 
     def apply_settings(self) -> None:
         """Called after the settings change so live knobs take effect at once."""
-        self._apply_download_limit()
-        if self._detect_limiter:
-            self._detect_limiter.set_limit(runtime.detect_concurrency)
+        self._apply_limits()
         self._notify()
 
+    def _cpu_ceilings(self) -> tuple[int, int]:
+        """(downloads, scans) this machine's CPU allocation can carry.
+
+        Only ever used to lower the configured numbers. Someone who sets two
+        parallel downloads on a sixteen-core box means two, not sixteen.
+        """
+        cpus = cpu.available()
+        return max(1, int(cpus * DOWNLOADS_PER_CPU)), max(1, int(cpus // CPUS_PER_SCAN))
+
     def _download_limit(self) -> int:
-        """How many downloads may run right now, given what else is happening.
+        """How many downloads may run right now, given everything else.
 
         Lowering this never interrupts a download that has already started —
         the limiter only gates new ones — so the queue drains to the smaller
-        number on its own and refills once the scan is done.
+        number on its own and refills once there is room again.
         """
         configured = runtime.max_concurrent
-        if not self._scanning:
-            return configured
-        return max(1, configured - min(self._scanning, DETECT_HEADROOM))
+        if runtime.cpu_aware:
+            configured = min(configured, self._cpu_ceilings()[0])
+        if self._scanning:
+            configured -= min(self._scanning, DETECT_HEADROOM)
+        return max(1, configured)
 
-    def _apply_download_limit(self) -> None:
+    def _detect_limit(self) -> int:
+        configured = runtime.detect_concurrency
+        if runtime.cpu_aware:
+            configured = min(configured, self._cpu_ceilings()[1])
+        return max(1, configured)
+
+    def _apply_limits(self) -> None:
         if self._limiter:
             self._limiter.set_limit(self._download_limit())
+        if self._detect_limiter:
+            self._detect_limiter.set_limit(self._detect_limit())
 
     # --- public API ----------------------------------------------------------
 
@@ -249,7 +276,7 @@ class QueueManager:
         try:
             # Take the headroom before the scan starts, not after, or a queue
             # that is already saturated keeps every core busy for its duration.
-            self._apply_download_limit()
+            self._apply_limits()
             entry["status"] = "running"
             self._notify()
             try:
@@ -275,7 +302,7 @@ class QueueManager:
             self._notify()
         finally:
             self._scanning -= 1
-            self._apply_download_limit()
+            self._apply_limits()
             self._detect_limiter.release()
 
     def forget_detection(self, url: str) -> bool:
@@ -362,11 +389,13 @@ class QueueManager:
                 "ffmpeg": settings.ffmpeg_available,
                 **runtime.public(),
             },
-            # The limit actually in force, which dips below the configured one
-            # while a scan is running. Sent so the queue can say why it is not
-            # starting anything rather than looking stuck.
+            # The limits actually in force, which dip below the configured ones
+            # while a scan runs or on a small machine. Sent so the queue can say
+            # why it is not starting anything rather than looking stuck.
             "download_limit": self._download_limit(),
+            "detect_limit": self._detect_limit(),
             "scanning": self._scanning,
+            "cpus": round(cpu.available(), 2),
             "now": time.time(),
         }
 

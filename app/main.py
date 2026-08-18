@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, naming
+from . import __version__, cpu, naming
 from .config import settings
 from .jobs import queue
 from .models import DownloadRequest
@@ -98,6 +98,7 @@ async def health() -> dict:
         "sniffer": settings.playwright_available,
         "supervisor": _supervisor(),
         "boot_id": BOOT_ID,
+        "cpus": round(cpu.available(), 2),
     }
 
 

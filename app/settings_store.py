@@ -71,6 +71,20 @@ def _schema() -> tuple[Knob, ...]:
             help="How many downloads run at the same time. Applies immediately.",
         ),
         Knob(
+            key="cpu_aware",
+            label="Scale to available CPU",
+            kind="bool",
+            default=settings.cpu_aware,
+            group="Downloads",
+            help=(
+                "Treat the two 'at once' settings — this one and 'Pages scanned "
+                "at once' — as ceilings, and stay under them on a machine with "
+                "fewer cores than that. Cores are counted at startup, honouring "
+                "container CPU limits, so restart after changing a VM or "
+                "container's allocation. Turn off to use the numbers exactly."
+            ),
+        ),
+        Knob(
             key="stall_timeout",
             label="Stall timeout",
             kind="int",

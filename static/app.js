@@ -120,6 +120,9 @@ let lastDetections = [];
 let lastJobs = [];
 /** Download slots in force right now — below the setting while a scan runs. */
 let downloadLimit = 0;
+/** Scans in the browser right now, and the CPUs this server can actually use. */
+let scanning = 0;
+let cpuCount = 0;
 let serverSettings = {};
 /** Server clock from the last snapshot — retry countdowns use it, not ours. */
 let serverNow = Date.now() / 1000;
@@ -170,6 +173,8 @@ function render(state) {
   renderCapabilities(serverSettings);
   renderSettings(serverSettings.schema, serverSettings.values);
   downloadLimit = state.download_limit || 0;
+  scanning = state.scanning || 0;
+  cpuCount = state.cpus || 0;
   renderDetections(state.detections || []);
   lastJobs = state.jobs || [];
   renderJobs(lastJobs);
@@ -679,11 +684,13 @@ function renderJobs(jobs) {
   const container = $('#queue');
   const active = jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
   const configured = serverSettings.values?.max_concurrent;
-  // While a scan runs, fewer downloads start than the setting allows. Say so,
-  // or a queue sitting at one download looks like it has wedged.
+  // Fewer downloads start than the setting allows while a scan is running, or
+  // on a machine with too few cores for it. Say which, or a queue sitting at
+  // one download looks like it has wedged.
   const held = configured && downloadLimit ? configured - downloadLimit : 0;
+  const why = scanning ? 'while scanning' : `on ${cpuCount} CPU${cpuCount === 1 ? '' : 's'}`;
   const heldNote = held > 0
-    ? ` · ${downloadLimit} at a time while scanning (of ${configured})` : '';
+    ? ` · ${downloadLimit} at a time ${why} (of ${configured})` : '';
   $('#queue-count').textContent = jobs.length
     ? `${jobs.length} total${active ? ` · ${active} active` : ''}${heldNote}` : '';
 

@@ -46,6 +46,9 @@ class Settings:
     settings_file: Path = field(default_factory=lambda: _env_path("SETTINGS_FILE", "./settings.json"))
 
     max_concurrent: int = field(default_factory=lambda: _env_int("MAX_CONCURRENT_DOWNLOADS", 2))
+    #: Keep the concurrency settings under what the current CPU allocation can
+    #: carry. On by default: the numbers above are ceilings, never targets.
+    cpu_aware: bool = field(default_factory=lambda: _env_bool("CPU_AWARE", True))
 
     #: Seconds a running download may make no progress before it counts as stuck.
     stall_timeout: int = field(default_factory=lambda: _env_int("STALL_TIMEOUT", 90))
