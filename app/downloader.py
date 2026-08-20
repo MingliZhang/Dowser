@@ -22,11 +22,14 @@ from pathlib import Path
 
 import httpx
 
+from . import logs
 from .config import settings
 from .models import Job, Stream
 from .settings_store import runtime, temp_dir
 
 ProgressFn = Callable[[dict], None]
+
+log = logs.get(__name__)
 
 #: HTTP options that make ffmpeg survive flaky CDNs.
 FFMPEG_NET_OPTS = [
@@ -293,6 +296,11 @@ async def _ffmpeg_attempt(
             await stderr_task
 
     if process.returncode != 0:
+        # The exact invocation, which is the first thing anyone diagnosing this
+        # would ask for. Safe to write down: the formatter strips the Cookie and
+        # Authorization values out of the header blob on the way to the file.
+        log.warning("ffmpeg exited %s for %s\n  command: %s",
+                    process.returncode, job.filename, " ".join(cmd))
         return " ".join(stderr_tail[-4:]).strip() or f"ffmpeg exited with {process.returncode}"
     return None
 

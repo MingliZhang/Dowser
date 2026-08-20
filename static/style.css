@@ -553,3 +553,16 @@ details[open] .summary-row::before { transform: rotate(90deg); }
 .log-view .err { color: var(--error); }
 .log-view .warn { color: var(--warn); }
 .log-view .mark { color: var(--text); }
+
+/* An <a> that has to sit in a row of buttons without looking like a link. */
+.button-link {
+  display: inline-block;
+  text-decoration: none;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  padding: 4px 9px;
+  font-size: 12.5px;
+}
+.button-link:hover { color: var(--text); background: var(--panel-2); }

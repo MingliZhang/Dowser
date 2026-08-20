@@ -1085,6 +1085,19 @@ async function loadLog() {
 }
 
 $('#log-refresh').addEventListener('click', loadLog);
+
+$('#log-copy').addEventListener('click', async () => {
+  // Fetches the file rather than scraping the panel: the view may be filtered
+  // down to problems only, and what gets handed over should be the whole thing.
+  try {
+    const response = await fetch('/api/logs/download');
+    if (!response.ok) throw new Error(`Request failed (${response.status})`);
+    await navigator.clipboard.writeText(await response.text());
+    toast('Log copied — paste it wherever you need it');
+  } catch (error) {
+    toast(`Could not copy the log: ${error.message}`, true);
+  }
+});
 $('#log-errors-only').addEventListener('change', loadLog);
 // Only fetched when the panel is actually opened — no point polling a file
 // nobody is looking at.

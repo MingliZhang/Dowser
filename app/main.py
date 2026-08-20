@@ -5,16 +5,18 @@ import asyncio
 import contextlib
 import logging
 import os
+import platform
 import re
 import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -34,6 +36,42 @@ BOOT_ID = uuid.uuid4().hex[:12]
 
 
 log = logs.get(__name__)
+
+
+def _tool_version(binary: str, *args: str) -> str:
+    """First line of a tool's --version, or why it could not be asked."""
+    try:
+        result = subprocess.run(
+            [binary, *(args or ("-version",))],
+            capture_output=True, text=True, timeout=5,
+        )
+    except FileNotFoundError:
+        return "not on PATH"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"unavailable ({exc.__class__.__name__})"
+    out = (result.stdout or result.stderr or "").strip().splitlines()
+    return out[0][:120] if out else "no output"
+
+
+def _environment_lines() -> list[str]:
+    """Everything worth knowing before reading a failure below it.
+
+    Gathered once at startup rather than asked for afterwards: by the time a
+    log is being read, the machine that produced it is usually out of reach.
+    """
+    return [
+        f"platform={platform.system()} {platform.release()} ({platform.machine()})",
+        f"python={platform.python_version()} cpus={cpu.available()}",
+        f"ffmpeg={_tool_version(settings.ffmpeg)}",
+        f"ffprobe={_tool_version(settings.ffprobe)}",
+        f"yt-dlp={_tool_version(settings.ytdlp, '--version')}",
+        f"sniffer={'ready' if settings.playwright_available else 'unavailable'}"
+        f" downloads={settings.download_dir}",
+        f"parallel_downloads={runtime.max_concurrent} scans={runtime.detect_concurrency}"
+        f" cpu_aware={runtime.cpu_aware} pause_for_scans={runtime.pause_for_scans}",
+        f"stall_timeout={runtime.stall_timeout} retries={runtime.max_retries}"
+        f" verify={runtime.verify_downloads}",
+    ]
 
 
 def _install_crash_handlers(loop: asyncio.AbstractEventLoop) -> None:
@@ -67,12 +105,14 @@ async def lifespan(app: FastAPI):
     )
     _install_crash_handlers(asyncio.get_running_loop())
     # The banner is the anchor for everything below it: it says which run a
-    # later failure belongs to, and on what sort of machine.
+    # later failure belongs to, on what machine, with which tools. Written on
+    # every start so a log handed over months later still explains itself.
     log.info(
-        "started  version=%s pid=%s cpus=%s supervisor=%s log=%s",
-        __version__, os.getpid(), cpu.available(), _supervisor() or "none",
-        written or "unavailable",
+        "started  version=%s pid=%s supervisor=%s log=%s",
+        __version__, os.getpid(), _supervisor() or "none", written or "unavailable",
     )
+    for line in _environment_lines():
+        log.info("env      %s", line)
     if written is None:
         print(f"\n  WARNING: could not open {settings.log_file} for writing; "
               "failures will only appear on the console.\n", flush=True)
@@ -224,6 +264,25 @@ async def read_logs(lines: int = 200) -> dict:
         "size": path.stat().st_size if path.exists() else 0,
         "lines": logs.tail(path, max(1, min(lines, 2000))),
     }
+
+
+@app.get("/api/logs/download")
+async def download_logs() -> Response:
+    """The whole kept log as one plain-text file, rotations included.
+
+    A single attachment rather than a folder of numbered files, because the
+    point of it is to be handed to someone else in one piece.
+    """
+    path = settings.log_file
+    text = logs.read_all(path)
+    if not text:
+        raise HTTPException(404, f"No log has been written yet at {path}")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return Response(
+        content=text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="dowser-{stamp}.log"'},
+    )
 
 
 @app.get("/api/settings")
