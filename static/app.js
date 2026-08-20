@@ -1041,5 +1041,56 @@ $('#restart').addEventListener('click', async () => {
   }
 });
 
+/* ------------------------------------------------------------------ log view */
+
+const LOG_LEVEL = /\s(ERROR|CRITICAL|WARNING)\s/;
+
+function renderLog(payload) {
+  const path = $('#log-path');
+  const view = $('#log-view');
+  path.textContent = payload.path || '';
+  path.title = 'The file on the server, if you would rather read it there';
+
+  const onlyProblems = $('#log-errors-only').checked;
+  const lines = (payload.lines || []).filter(
+    (line) => !onlyProblems || LOG_LEVEL.test(line) || / started | stopped cleanly/.test(line));
+
+  if (!lines.length) {
+    view.textContent = payload.size
+      ? (onlyProblems ? 'Nothing has gone wrong yet.' : 'The log is empty.')
+      : 'No log file yet — it appears the first time the server writes to it.';
+    return;
+  }
+
+  view.innerHTML = lines.map((line) => {
+    const cls = /\s(ERROR|CRITICAL)\s/.test(line) ? 'err'
+      : /\sWARNING\s/.test(line) ? 'warn'
+      : /started |stopped cleanly/.test(line) ? 'mark' : '';
+    return cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
+  }).join('\n');
+  view.scrollTop = view.scrollHeight;
+
+  const problems = (payload.lines || []).filter((l) => LOG_LEVEL.test(l)).length;
+  $('#log-summary').textContent = problems
+    ? `${problems} problem${problems === 1 ? '' : 's'} in the last ${payload.lines.length} lines`
+    : 'failures and restarts';
+}
+
+async function loadLog() {
+  try {
+    renderLog(await api('/api/logs?lines=400'));
+  } catch (error) {
+    $('#log-view').textContent = `Could not read the log: ${error.message}`;
+  }
+}
+
+$('#log-refresh').addEventListener('click', loadLog);
+$('#log-errors-only').addEventListener('change', loadLog);
+// Only fetched when the panel is actually opened — no point polling a file
+// nobody is looking at.
+$('#log-details').addEventListener('toggle', () => {
+  if ($('#log-details').open) loadLog();
+});
+
 connect();
 initRestartButton();

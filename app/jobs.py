@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import cpu, downloader, load, naming, verify
+from . import cpu, downloader, load, logs, naming, verify
 from .config import settings
 from .models import DownloadItem, Job, JobStatus
 from .settings_store import download_dir, runtime, temp_dir
@@ -22,6 +22,8 @@ WATCHDOG_INTERVAL = 2.0
 #: Progress ticks arrive ~4x a second; persisting every one of them would write
 #: to disk all day on a long-running server. State is checkpointed instead.
 SAVE_INTERVAL = 5.0
+
+log = logs.get(__name__)
 #: Download slots handed back to detection while a scan is actually running.
 #: A browser scan is the most expensive thing here — Chromium plus a page load
 #: — and it competes with ffmpeg for the same cores, so on a small box a full
@@ -390,6 +392,7 @@ class QueueManager:
             try:
                 result = await detector.detect(url, quick=quick)
             except Exception as exc:  # noqa: BLE001 - one bad page must not stop a batch
+                log.error("detection failed for %s: %s", url, exc, exc_info=exc)
                 entry.update(
                     status="error",
                     notes=[f"Detection failed: {exc}"[:400]],
@@ -592,6 +595,8 @@ class QueueManager:
             for job in list(self.jobs.values()):
                 if job.status == JobStatus.ERROR and job.retry_at and job.retry_at <= now:
                     job.retry_count += 1
+                    log.warning("retry %s of %s: %s", job.retry_count,
+                                runtime.max_retries, job.filename)
                     self._requeue(
                         job,
                         f"Automatic retry {job.retry_count} of {runtime.max_retries}...",
@@ -760,6 +765,8 @@ class QueueManager:
                 self._stalled.discard(job.id)
                 job.status = JobStatus.ERROR
                 job.message = f"Stalled — no progress for {runtime.stall_timeout}s"
+                log.warning("stalled after %ss with no progress: %s [%s]",
+                            runtime.stall_timeout, job.filename, job.stream.url)
                 self._schedule_retry(job)
                 return
             if self._shutting_down:
@@ -777,6 +784,11 @@ class QueueManager:
                 return
             job.status = JobStatus.ERROR
             job.message = str(exc)[:400] or exc.__class__.__name__
+            # Permanent failures carry their whole explanation in the message;
+            # anything else may have a traceback worth keeping.
+            permanent = isinstance(exc, downloader.PermanentDownloadError)
+            log.error("download failed: %s [%s] — %s", job.filename, job.stream.url,
+                      job.message, exc_info=None if permanent else exc)
             self._schedule_retry(job, exc)
         finally:
             job.finished_at = time.time()

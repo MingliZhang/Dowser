@@ -82,6 +82,26 @@
       <div id="detections"></div>
     </section>
 
+    <section class="panel log-panel">
+      <details id="log-details">
+        <summary>
+          <span class="summary-row">
+            <h2>Log</h2>
+            <span class="counter" id="log-summary">failures and restarts</span>
+          </span>
+        </summary>
+        <div class="log-foot">
+          <button id="log-refresh" class="ghost tiny">Refresh</button>
+          <label class="checkbox" title="Hide everything except warnings and errors.">
+            <input type="checkbox" id="log-errors-only" checked /> Problems only
+          </label>
+          <span class="spacer"></span>
+          <code class="log-path" id="log-path"></code>
+        </div>
+        <pre class="log-view" id="log-view">Loading…</pre>
+      </details>
+    </section>
+
     <section class="panel">
       <div class="panel-head">
         <h2>Downloads</h2>

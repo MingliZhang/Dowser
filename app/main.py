@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import re
 import signal
 import subprocess
 import sys
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, cpu, naming
+from . import __version__, cpu, logs, naming
 from .config import settings
 from .jobs import queue
 from .models import DownloadRequest
@@ -31,8 +33,50 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 BOOT_ID = uuid.uuid4().hex[:12]
 
 
+log = logs.get(__name__)
+
+
+def _install_crash_handlers(loop: asyncio.AbstractEventLoop) -> None:
+    """Route anything that escapes to the log file as well as the console.
+
+    An exception nobody caught is precisely the one worth having on disk, and
+    it is the class of failure that otherwise leaves no trace at all.
+    """
+
+    def on_loop_error(_loop, context) -> None:
+        exc = context.get("exception")
+        log.error("unhandled error in the event loop: %s",
+                  context.get("message", ""), exc_info=exc)
+
+    loop.set_exception_handler(on_loop_error)
+
+    def on_thread_error(args) -> None:
+        log.error("unhandled error in thread %s", getattr(args, "thread", None),
+                  exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    threading.excepthook = on_thread_error
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    written = logs.setup(
+        settings.log_file,
+        level=settings.log_level,
+        max_bytes=settings.log_max_bytes,
+        backups=settings.log_backups,
+    )
+    _install_crash_handlers(asyncio.get_running_loop())
+    # The banner is the anchor for everything below it: it says which run a
+    # later failure belongs to, and on what sort of machine.
+    log.info(
+        "started  version=%s pid=%s cpus=%s supervisor=%s log=%s",
+        __version__, os.getpid(), cpu.available(), _supervisor() or "none",
+        written or "unavailable",
+    )
+    if written is None:
+        print(f"\n  WARNING: could not open {settings.log_file} for writing; "
+              "failures will only appear on the console.\n", flush=True)
+
     await queue.start()
     try:
         yield
@@ -43,6 +87,11 @@ async def lifespan(app: FastAPI):
 
         await sniffer.shutdown()
         await manifest.aclose()
+        # The line that makes the file diagnostic rather than merely a record:
+        # if it is missing before the next startup banner, this process did not
+        # get to shut down — it was killed.
+        log.info("stopped cleanly")
+        logging.shutdown()
 
 
 app = FastAPI(title="Dowser", lifespan=lifespan)
@@ -159,6 +208,22 @@ async def restart() -> dict:
     global _restart_task
     _restart_task = asyncio.create_task(_exit_soon())
     return {"status": "restarting", "supervisor": supervisor, "interrupted": active}
+
+
+@app.get("/api/logs")
+async def read_logs(lines: int = 200) -> dict:
+    """The tail of the log, so the answer is in the UI rather than on the box.
+
+    Reading it over SSH means knowing where it went, which supervisor swallowed
+    it, and whether that machine's journal survives a reboot. This is the same
+    information, one click away.
+    """
+    path = settings.log_file
+    return {
+        "path": str(path),
+        "size": path.stat().st_size if path.exists() else 0,
+        "lines": logs.tail(path, max(1, min(lines, 2000))),
+    }
 
 
 @app.get("/api/settings")

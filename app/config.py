@@ -44,6 +44,15 @@ class Settings:
     state_file: Path = field(default_factory=lambda: _env_path("STATE_FILE", "./state.json"))
     #: UI-tunable settings; these values are only the starting defaults.
     settings_file: Path = field(default_factory=lambda: _env_path("SETTINGS_FILE", "./settings.json"))
+    #: Rotating record of failures and restarts. Defaults to sitting next to the
+    #: state file, so it lands on the same volume that already survives restarts.
+    log_file: Path | None = field(
+        default_factory=lambda: _env_path("LOG_FILE", "") if os.getenv("LOG_FILE") else None
+    )
+    log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
+    #: Rotation, so an unattended server cannot fill its disk with its own log.
+    log_max_bytes: int = field(default_factory=lambda: _env_int("LOG_MAX_BYTES", 2_000_000))
+    log_backups: int = field(default_factory=lambda: _env_int("LOG_BACKUPS", 3))
 
     max_concurrent: int = field(default_factory=lambda: _env_int("MAX_CONCURRENT_DOWNLOADS", 2))
     #: Keep the concurrency settings under what the current CPU allocation can
@@ -122,6 +131,8 @@ class Settings:
             self.temp_dir = self.download_dir / ".incomplete"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        if self.log_file is None:
+            self.log_file = self.state_file.parent / "dowser.log"
         self.max_concurrent = max(1, self.max_concurrent)
 
     @property

@@ -10,6 +10,8 @@ config/
 state.json
 settings.json
 state.tmp
+dowser.log
+dowser.log.*
 *.tmp
 
 # --- python --------------------------------------------------------
