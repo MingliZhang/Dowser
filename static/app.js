@@ -816,6 +816,9 @@ function paintJob(node, job) {
 
   const bits = [statusText];
   if (job.status === 'running') {
+    // Before the first byte there is nothing to show but a status word, which
+    // reads as stalled. Whatever the downloader is waiting on says more.
+    if (!job.downloaded_bytes && job.message) bits.push(job.message);
     if (job.percent != null) bits.push(`${job.percent.toFixed(1)}%`);
     if (job.downloaded_bytes) {
       bits.push(job.total_bytes

@@ -707,13 +707,17 @@ class QueueManager:
     async def _worker(self) -> None:
         assert self._limiter is not None
         while True:
-            job_id = await self._pending.get()
-            job = self.jobs.get(job_id)
-            if not job or job.status != JobStatus.QUEUED:
-                continue
-
+            # Slot first, then the job. Taking work off the queue before there
+            # is capacity to run it lets several workers sit holding jobs, and
+            # which of them wins the next free slot is then down to asyncio's
+            # wakeup order rather than the order the jobs were queued in. This
+            # way the queue itself decides, and it is strictly first-in-first-out.
             await self._limiter.acquire()
             try:
+                job_id = await self._pending.get()
+                job = self.jobs.get(job_id)
+                if not job or job.status != JobStatus.QUEUED:
+                    continue
                 task = asyncio.create_task(self._process(job))
                 self._tasks[job.id] = task
                 try:

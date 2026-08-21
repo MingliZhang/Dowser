@@ -41,6 +41,13 @@ FFMPEG_NET_OPTS = [
 ]
 
 
+#: A stream probe holds a download slot with nothing moving, so it is kept
+#: short. ffprobe that has not answered by now is not about to, and the only
+#: cost of giving up is a progress bar showing elapsed time instead of a
+#: percentage.
+PROBE_TIMEOUT = 15
+
+
 class DownloadError(RuntimeError):
     pass
 
@@ -225,6 +232,9 @@ async def _run_ffmpeg(job: Job, temp_path: Path, on_progress: ProgressFn) -> Pat
 
     probed: dict = {}
     if need_duration or (need_codec and not stream.audio_url):
+        # Visible: this can take a few seconds on a slow manifest, and a job
+        # stuck at "Starting..." with no bytes reads as broken.
+        on_progress({"message": "Reading stream details..."})
         probed = await _probe(stream)
     if need_duration:
         duration = probed.get("duration")
@@ -365,7 +375,7 @@ async def _probe(stream: Stream, url: str | None = None) -> dict:
         process = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
         )
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=45)
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=PROBE_TIMEOUT)
         payload = json.loads(stdout or b"{}")
     except (TimeoutError, ValueError, json.JSONDecodeError, OSError):
         return {}
