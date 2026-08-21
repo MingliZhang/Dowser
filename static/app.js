@@ -143,6 +143,9 @@ const cardKeys = new Map();       // url -> signature of the last render
 const jobNodes = new Map();       // jobId -> element
 /** Detections from the last snapshot, so batch actions know what is on screen. */
 let lastDetections = [];
+/** Carried between frames, because delta frames leave these out. */
+let knownDetections = [];
+let knownSchema = null;
 /** Jobs from the last snapshot, so the restart prompt can count what is running. */
 let lastJobs = [];
 /** Download slots in force right now — below the setting while a scan runs. */
@@ -202,8 +205,17 @@ function connect() {
 
 /* --------------------------------------------------------------- rendering */
 
+/**
+ * Repeat frames omit the settings schema and the detection list, which never
+ * change while a progress bar ticks. Carry the last known values forward so a
+ * delta frame renders exactly like a full one.
+ */
 function render(state) {
   serverSettings = state.settings || {};
+  if (serverSettings.schema) knownSchema = serverSettings.schema;
+  else serverSettings.schema = knownSchema;
+  if (state.detections) knownDetections = state.detections;
+
   serverNow = state.now || Date.now() / 1000;
   renderCapabilities(serverSettings);
   renderSettings(serverSettings.schema, serverSettings.values);
@@ -212,7 +224,7 @@ function render(state) {
   cpuCount = state.cpus || 0;
   shed = state.shed || 0;
   pausedCount = state.paused || 0;
-  renderDetections(state.detections || []);
+  renderDetections(knownDetections);
   lastJobs = state.jobs || [];
   renderJobs(lastJobs);
 }
@@ -424,7 +436,9 @@ function renderCapabilities(settings) {
   pills.push(
     `<span class="pill" title="Where finished files are written — change it in Settings">` +
     `📁 ${esc(settings.download_dir || '')}</span>`);
-  $('#capabilities').innerHTML = pills.join('');
+  const html = pills.join('');
+  const bar = $('#capabilities');
+  if (bar._html !== html) { bar._html = html; bar.innerHTML = html; }
 }
 
 function renderDetections(allDetections) {
@@ -836,7 +850,7 @@ function paintJob(node, job) {
     : '';
   const fileHref = relative ? `/files/${relative.split('/').map(encodeURIComponent).join('/')}` : '';
 
-  node.innerHTML = `
+  const html = `
     <div>
       <div class="job-name">${esc(job.filename)}</div>
       <div class="job-sub">${esc(bits.filter(Boolean).join(' · '))}</div>
@@ -855,6 +869,13 @@ function paintJob(node, job) {
       ${job.status !== 'running' ? '<button class="ghost tiny remove">✕</button>' : ''}
     </div>
     <div class="${barClass}"><span style="width:${width}%"></span></div>`;
+
+  // Rebuilding a row costs a DOM teardown and fresh listeners. A finished job
+  // renders identically on every frame, so most rows in a busy queue can be
+  // left alone entirely; only what actually changed is repainted.
+  if (node._html === html) return;
+  node._html = html;
+  node.innerHTML = html;
 
   node.querySelector('.cancel')?.addEventListener('click', () =>
     api(`/api/jobs/${job.id}/cancel`, { method: 'POST' }).catch((e) => toast(e.message, true)));

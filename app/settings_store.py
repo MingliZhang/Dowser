@@ -280,6 +280,9 @@ class SettingsStore:
         self.schema: tuple[Knob, ...] = _schema()
         self.values: dict[str, Any] = {knob.key: knob.default for knob in self.schema}
         self._by_key = {knob.key: knob for knob in self.schema}
+        # Built once: the schema is fixed for the life of the process, and
+        # rebuilding it for every state broadcast was half the cost of one.
+        self._schema_json = [asdict(knob) for knob in self.schema]
         self._load()
 
     def __getattr__(self, name: str) -> Any:
@@ -353,10 +356,11 @@ class SettingsStore:
         return self.values
 
     def public(self) -> dict[str, Any]:
-        return {
-            "values": dict(self.values),
-            "schema": [asdict(knob) for knob in self.schema],
-        }
+        return {"values": dict(self.values), "schema": self._schema_json}
+
+    @property
+    def schema_json(self) -> list[dict[str, Any]]:
+        return self._schema_json
 
     def _save(self) -> None:
         tmp = self.path.with_suffix(".tmp")

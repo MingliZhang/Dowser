@@ -129,6 +129,11 @@ class QueueManager:
         #: one somebody cancelled on purpose.
         self._shutting_down = False
         self._last_save = 0.0
+        #: Bumped whenever the detection list changes, so repeat frames can skip
+        #: re-sending it. _sent_ is what subscribers have already been given.
+        self._detections_rev = 0
+        self._sent_detections_rev = -1
+        self._last_saved_payload = ""
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -372,7 +377,7 @@ class QueueManager:
             task = asyncio.create_task(self._detect(url, quick))
             self._detect_tasks.add(task)
             task.add_done_callback(self._detect_tasks.discard)
-        self._notify()
+        self._notify(detections=True)
         return accepted
 
     async def _detect(self, url: str, quick: bool) -> None:
@@ -388,7 +393,7 @@ class QueueManager:
             # that is already saturated keeps every core busy for its duration.
             self._apply_limits()
             entry["status"] = "running"
-            self._notify()
+            self._notify(detections=True)
             try:
                 result = await detector.detect(url, quick=quick)
             except Exception as exc:  # noqa: BLE001 - one bad page must not stop a batch
@@ -398,7 +403,7 @@ class QueueManager:
                     notes=[f"Detection failed: {exc}"[:400]],
                     detected_at=time.time(),
                 )
-                self._notify()
+                self._notify(detections=True)
                 return
 
             entry.update(
@@ -410,7 +415,7 @@ class QueueManager:
                 notes=result.notes,
                 detected_at=time.time(),
             )
-            self._notify()
+            self._notify(detections=True)
         finally:
             self._scanning -= 1
             self._resume_after_scan()
@@ -418,7 +423,10 @@ class QueueManager:
             self._detect_limiter.release()
 
     def forget_detection(self, url: str) -> bool:
-        return self.detections.pop(url, None) is not None
+        removed = self.detections.pop(url, None) is not None
+        if removed:
+            self._notify(detections=True)
+        return removed
 
     # --- job control ---------------------------------------------------------
 
@@ -487,20 +495,29 @@ class QueueManager:
     def clear_detections(self) -> int:
         count = len(self.detections)
         self.detections.clear()
-        self._notify()
+        self._notify(detections=True)
         return count
 
-    def snapshot(self) -> dict[str, Any]:
-        return {
+    def snapshot(self, *, full: bool = True) -> dict[str, Any]:
+        """Build a state frame.
+
+        ``full`` carries everything and is what a newly connected socket needs.
+        The repeat frames sent while a download runs leave out the two parts
+        that rarely change — the settings schema, which is fixed for the life of
+        the process, and the detection list with all its stream metadata. Those
+        dominate the payload, and re-sending them four times a second was most
+        of the traffic on a page that only wanted a progress bar to move.
+        """
+        payload: dict[str, Any] = {
             "type": "state",
             "jobs": [job.public() for job in self.jobs.values()],
-            "detections": list(self.detections.values()),
             "settings": {
                 "download_dir": str(download_dir()),
                 "sniffer": settings.playwright_available,
                 "ffmpeg": settings.ffmpeg_available,
-                **runtime.public(),
+                "values": dict(runtime.values),
             },
+            "detections_rev": self._detections_rev,
             # The limits actually in force, which dip below the configured ones
             # while a scan runs or on a small machine. Sent so the queue can say
             # why it is not starting anything rather than looking stuck.
@@ -514,6 +531,11 @@ class QueueManager:
             "paused": len(self._paused),
             "now": time.time(),
         }
+        if full:
+            payload["settings"]["schema"] = runtime.schema_json
+        if full or self._detections_rev != self._sent_detections_rev:
+            payload["detections"] = list(self.detections.values())
+        return payload
 
     # --- subscribers ---------------------------------------------------------
 
@@ -523,7 +545,9 @@ class QueueManager:
     def unsubscribe(self, websocket) -> None:
         self._subscribers.discard(websocket)
 
-    def _notify(self) -> None:
+    def _notify(self, *, detections: bool = False) -> None:
+        if detections:
+            self._detections_rev += 1
         self._dirty.set()
 
     async def _flush_loop(self) -> None:
@@ -531,15 +555,20 @@ class QueueManager:
         while True:
             await self._dirty.wait()
             self._dirty.clear()
-            payload = self.snapshot()
+            payload = self.snapshot(full=False)
+            # One encode for every subscriber; send_json would repeat the work
+            # per socket, and the frames are identical.
+            text = json.dumps(payload, separators=(",", ":"))
             dead = []
             for websocket in list(self._subscribers):
                 try:
-                    await websocket.send_json(payload)
+                    await websocket.send_text(text)
                 except Exception:  # noqa: BLE001
                     dead.append(websocket)
             for websocket in dead:
                 self._subscribers.discard(websocket)
+            if "detections" in payload:
+                self._sent_detections_rev = payload["detections_rev"]
             self._checkpoint()
             await asyncio.sleep(0.25)
 
@@ -816,10 +845,16 @@ class QueueManager:
                 if d.get("status") in {"ok", "none", "error"}
             ],
         }
+        text = json.dumps(payload, indent=2)
+        # Progress ticks move percentages that are not persisted, so most
+        # checkpoints would rewrite a byte-identical file.
+        if text == self._last_saved_payload:
+            return
         tmp = settings.state_file.with_suffix(".tmp")
         try:
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.write_text(text, encoding="utf-8")
             tmp.replace(settings.state_file)
+            self._last_saved_payload = text
         except OSError:
             pass
 
