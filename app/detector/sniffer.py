@@ -225,6 +225,13 @@ async def sniff(
             if req_url.startswith(("data:", "blob:")) or is_noise(req_url):
                 return
 
+            # Redirects carry the media URL but no media, and the browser
+            # re-requests the target anyway — recording both would offer one
+            # video twice. Errors are not downloadable at all, and letting one
+            # satisfy _is_enough would end the sniff on a dud.
+            if not 200 <= response.status < 300:
+                return
+
             content_type = (response.headers or {}).get("content-type", "")
             kind = classify(req_url, content_type)
             if kind == "unknown":

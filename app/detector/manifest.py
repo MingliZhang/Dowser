@@ -44,6 +44,8 @@ class ManifestInfo:
     is_media_playlist: bool = False
     is_live: bool = False
     error: str | None = None
+    #: URL the manifest was finally served from, after any redirects.
+    resolved_url: str = ""
 
 
 #: One client for every manifest fetch. A page's master playlist and its variant
@@ -79,12 +81,15 @@ async def aclose() -> None:
         _client = None
 
 
-async def fetch_text(url: str, headers: dict[str, str], limit: int = 4_000_000) -> str:
+async def fetch_text(
+    url: str, headers: dict[str, str], limit: int = 4_000_000
+) -> tuple[str, str]:
+    """Return a manifest's body and the URL it was finally served from."""
     request_headers = {"User-Agent": settings.user_agent, **headers}
     client = await _get_client()
     resp = await client.get(url, headers=request_headers)
     resp.raise_for_status()
-    return resp.text[:limit]
+    return resp.text[:limit], str(resp.url)
 
 
 def _parse_attrs(line: str) -> dict[str, str]:
@@ -221,15 +226,22 @@ def parse_dash(text: str, base_url: str) -> ManifestInfo:
 async def inspect(url: str, kind: str, headers: dict[str, str]) -> ManifestInfo:
     """Download and parse a manifest; never raises."""
     try:
-        text = await fetch_text(url, headers)
+        text, final_url = await fetch_text(url, headers)
     except Exception as exc:  # noqa: BLE001 - detection must survive any failure
         return ManifestInfo(variants=[], error=str(exc))
 
+    # Relative URLs inside a manifest resolve against the URL the body actually
+    # came from. Resolving against the URL we asked for instead points every
+    # variant at a path that may not exist on the host we were redirected to —
+    # and makes one redirected manifest look like two unrelated videos.
     if kind == "hls":
-        return parse_hls(text, url)
-    if kind == "dash":
-        return parse_dash(text, url)
-    return ManifestInfo(variants=[], error=f"no parser for {kind}")
+        info = parse_hls(text, final_url)
+    elif kind == "dash":
+        info = parse_dash(text, final_url)
+    else:
+        return ManifestInfo(variants=[], error=f"no parser for {kind}")
+    info.resolved_url = final_url
+    return info
 
 
 def _int(value: str | None) -> int | None:

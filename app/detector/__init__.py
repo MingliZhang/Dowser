@@ -14,6 +14,7 @@ from .classify import (
     Captured,
     classify,
     container_for,
+    dedupe_key,
     guess_container,
 )
 from .sniffer import sniff
@@ -88,10 +89,10 @@ async def detect(url: str, quick: bool = False, allow_fallback: bool = True) -> 
             # Everything one capture yields is one video: a master playlist's
             # 1080p/720p/480p are alternatives, not three things to download.
             for stream in capture_streams:
-                stream.group = stream.group or capture.url
+                stream.group = stream.group or dedupe_key(capture.url)
             streams.extend(capture_streams)
 
-        streams = _drop_covered_variants(streams)
+        streams = _merge_duplicate_groups(_drop_covered_variants(streams), notes)
 
         if not streams and result.segment_count:
             notes.append(
@@ -204,6 +205,19 @@ async def _streams_from_capture(capture: Captured, notes: list[str]) -> list[Str
 
 async def _expand_manifest(capture: Captured, notes: list[str]) -> list[Stream]:
     info = await manifest_mod.inspect(capture.url, capture.kind, capture.headers)
+    streams = _manifest_streams(capture, info, notes)
+    # Group on where the manifest ended up rather than on what we asked for:
+    # two captures of one redirecting manifest resolve to the same URL, and
+    # grouping them apart is what offers a single video twice.
+    group = dedupe_key(info.resolved_url or capture.url)
+    for stream in streams:
+        stream.group = group
+    return streams
+
+
+def _manifest_streams(
+    capture: Captured, info: manifest_mod.ManifestInfo, notes: list[str]
+) -> list[Stream]:
     label_base = "HLS" if capture.kind == "hls" else "DASH"
 
     if info.error or not info.variants:
@@ -358,6 +372,12 @@ def _rank_captures(captures: list[Captured]) -> list[Captured]:
     return sorted(captures, key=lambda c: (order.get(c.kind, 5), -(c.size or 0)))
 
 
+def _path_key(url: str) -> str:
+    """Identity of a URL ignoring its query — host and path only."""
+    parsed = urlparse(url)
+    return f"{parsed.netloc.lower()}{parsed.path}"
+
+
 def _drop_covered_variants(streams: list[Stream]) -> list[Stream]:
     """Remove variant playlists the player fetched that a master already covers.
 
@@ -365,18 +385,121 @@ def _drop_covered_variants(streams: list[Stream]) -> list[Stream]:
     up in the capture. Note that DASH representations all share the manifest URL
     and are told apart by resolution, so the URL alone cannot identify a stream.
     """
-    labelled = {s.url for s in streams if s.height is not None}
+    # Matched on host+path, not the full URL: players routinely re-request the
+    # rendition they settled on with a session token appended, and comparing
+    # whole URLs misses that the master already covers it. Ignoring the query
+    # is safe *here* because the only paths being matched are ones a master
+    # playlist named as its own renditions — we are recognising a member of a
+    # known set, not assuming query strings never pick content.
+    labelled = {_path_key(s.url) for s in streams if s.height is not None}
     kept: list[Stream] = []
     seen: set[tuple] = set()
     for stream in streams:
-        key = (stream.url, stream.kind, stream.height, stream.bitrate, stream.video_index)
+        key = (
+            dedupe_key(stream.url),
+            stream.kind,
+            stream.height,
+            stream.bitrate,
+            stream.video_index,
+        )
         if key in seen:
             continue
         # An unlabelled manifest the master already exposes as named qualities.
-        if stream.height is None and stream.kind != "subtitle" and stream.url in labelled:
+        if (
+            stream.height is None
+            and stream.kind != "subtitle"
+            and _path_key(stream.url) in labelled
+        ):
             continue
         seen.add(key)
         kept.append(stream)
+    return kept
+
+
+def _merge_duplicate_groups(streams: list[Stream], notes: list[str]) -> list[Stream]:
+    """Fold groups that are provably one video into a single group.
+
+    A page hands us the same video under more than one URL all the time: a
+    manifest that redirects, a second CDN host, a player that re-requests with a
+    fresh token. Each arrives as its own capture, so each becomes its own
+    "video" — and "best of each video" then queues one file twice under two
+    names, which is the duplicate people actually notice.
+
+    Only evidence that two groups reference the same media counts: a shared
+    rendition URL, or a byte-identical file under the same name. Matching
+    resolution ladders are deliberately not enough — two unrelated videos from
+    one encoder have identical ladders, and wrongly hiding a real second video
+    is worse than offering one duplicate.
+    """
+    parent: dict[str, str] = {}
+
+    def find(group: str) -> str:
+        parent.setdefault(group, group)
+        while parent[group] != group:
+            parent[group] = parent[parent[group]]
+            group = parent[group]
+        return group
+
+    def union(a: str, b: str) -> None:
+        root_a, root_b = find(a), find(b)
+        if root_a != root_b:
+            # The earlier group wins, so the merged group keeps the identity of
+            # the capture we ranked highest.
+            parent[root_b] = root_a
+
+    for stream in streams:
+        find(stream.group)
+
+    owner: dict[tuple, str] = {}
+    for stream in streams:
+        if stream.kind == "subtitle":
+            continue
+        marks: list[tuple] = [("url", dedupe_key(stream.url))]
+        if stream.kind == "file" and stream.filesize:
+            name = posixpath.basename(urlparse(stream.url).path)
+            marks.append(("file", name, stream.filesize))
+        for mark in marks:
+            if mark in owner:
+                union(owner[mark], stream.group)
+            else:
+                owner[mark] = stream.group
+
+    before = len({s.group for s in streams})
+    for stream in streams:
+        stream.group = find(stream.group)
+    after = len({s.group for s in streams})
+
+    # Whatever survives a merge is one video described twice, so the second
+    # description of each quality is redundant. Subtitles key on their own URL:
+    # two tracks can share a group and both still be worth having.
+    kept: list[Stream] = []
+    seen: set[tuple] = set()
+    for stream in streams:
+        if stream.kind == "subtitle":
+            key = ("subtitle", stream.group, stream.language, dedupe_key(stream.url))
+        else:
+            key = (
+                stream.group,
+                stream.kind,
+                stream.height,
+                stream.bitrate,
+                stream.video_index,
+                stream.codecs,
+            )
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(stream)
+
+    # before - after counts groups eliminated, which stays right whether one
+    # video arrived three times or two videos arrived twice each.
+    if after < before:
+        removed = before - after
+        notes.append(
+            f"Folded {removed} duplicate cop{'y' if removed == 1 else 'ies'} of an "
+            "already-listed video out of the results — the page served the same "
+            "video under more than one URL."
+        )
     return kept
 
 
