@@ -3,9 +3,11 @@
 /* ---------------------------------------------------------------- utilities */
 
 const $ = (sel) => document.querySelector(sel);
-const esc = (value) =>
-  String(value ?? '').replace(/[&<>"']/g, (ch) =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ESCAPES[ch]);
+
+/** Text that is rewritten several times a second: only touch it when it moved. */
+const setText = (el, value) => { if (el && el.textContent !== value) el.textContent = value; };
 
 const humanSize = (bytes) => {
   if (!bytes && bytes !== 0) return '';
@@ -31,9 +33,14 @@ const clock = (seconds) => {
  * Mirrors app/naming.py so the preview matches the file that gets written.
  * Slash-wrapped lines are regular expressions; everything else is literal.
  */
+let filterCacheKey = null;
+let filterCachePatterns = [];
+
 function compileFilters(raw) {
+  const key = String(raw || '');
+  if (key === filterCacheKey) return filterCachePatterns;
   const patterns = [];
-  for (const line of String(raw || '').split('\n')) {
+  for (const line of key.split('\n')) {
     const entry = line.trim();
     if (!entry || entry.startsWith('#')) continue;
     try {
@@ -48,6 +55,8 @@ function compileFilters(raw) {
       // The server rejects bad patterns on save; ignore them in the preview.
     }
   }
+  filterCacheKey = key;
+  filterCachePatterns = patterns;
   return patterns;
 }
 
@@ -98,8 +107,38 @@ const sanitize = (title) =>
 const activeFilters = () =>
   pendingSettings.get('title_filters') ?? serverSettings.values?.title_filters;
 
+/**
+ * applyFilters is an up-to-200-pass sweep over every pattern, and both of the
+ * values below are wanted for every card on screen on every state broadcast —
+ * four times a second. The inputs almost never move between frames, so the
+ * answers are kept until the filters themselves change.
+ */
+let derivedFor = null;
+const derivedTitles = new Map();
+
+function derive(title) {
+  const filters = activeFilters() ?? '';
+  if (derivedFor !== filters) { derivedFor = filters; derivedTitles.clear(); }
+  const key = title || '';
+  let entry = derivedTitles.get(key);
+  if (!entry) {
+    const filtered = applyFilters(key, filters);
+    entry = {
+      // A title, still readable: colons and slashes survive for editing.
+      clean: stripSiteSuffix(filtered.trim()).replace(/\s+/g, ' ').trim(),
+      // The filename that title will actually produce.
+      stem: sanitize(filtered),
+    };
+    // One entry per distinct title ever seen; the cap only stops a very long
+    // session from accumulating them without bound.
+    if (derivedTitles.size > 500) derivedTitles.clear();
+    derivedTitles.set(key, entry);
+  }
+  return entry;
+}
+
 /** The filename a title will actually produce, filters included. */
-const finalStem = (title) => sanitize(applyFilters(title, activeFilters()));
+const finalStem = (title) => derive(title).stem;
 
 /**
  * A detected title with the filters and the site suffix already taken out,
@@ -108,9 +147,7 @@ const finalStem = (title) => sanitize(applyFilters(title, activeFilters()));
  * and readable while it is being edited. Removing a pattern leaves the gap
  * behind it, hence the tidy-up.
  */
-const cleanTitle = (title) =>
-  stripSiteSuffix(applyFilters(title || '', activeFilters()).trim())
-    .replace(/\s+/g, ' ').trim();
+const cleanTitle = (title) => derive(title).clean;
 
 let toastTimer;
 function toast(message, bad = false) {
@@ -140,12 +177,19 @@ async function api(path, options = {}) {
 /** Per-URL UI state that must survive the 4x/second state broadcasts. */
 const local = new Map();          // url -> { title, selected:Set<streamId>, touchedTitle:boolean }
 const cardKeys = new Map();       // url -> signature of the last render
+const cardNodes = new Map();      // url -> element, so a redraw never scans the DOM
 const jobNodes = new Map();       // jobId -> element
 /** Detections from the last snapshot, so batch actions know what is on screen. */
 let lastDetections = [];
 /** Carried between frames, because delta frames leave these out. */
 let knownDetections = [];
 let knownSchema = null;
+/** The server's detection revision, and the one the cards on screen were built
+ *  from. Equal means nothing about any card changed and the list can be left. */
+let knownDetectionsRev = null;
+let paintedDetectionsRev = null;
+/** True while at least one page is still being scanned. */
+let scanTicking = false;
 /** Jobs from the last snapshot, so the restart prompt can count what is running. */
 let lastJobs = [];
 /** Download slots in force right now — below the setting while a scan runs. */
@@ -187,6 +231,12 @@ function localFor(url, detection) {
 
 let socket;
 let reconnectDelay = 500;
+/** One keepalive for the life of the page. Starting a fresh interval on every
+ *  reconnect left the old ones running, so a flaky link ended up pinging once
+ *  per reconnect it had ever made. */
+let pingTimer = null;
+/** A frame landed while the tab was hidden: taken in, but not yet drawn. */
+let paintPending = false;
 
 function connect() {
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -194,14 +244,30 @@ function connect() {
 
   socket.onopen = () => {
     reconnectDelay = 500;
-    setInterval(() => socket.readyState === WebSocket.OPEN && socket.send('ping'), 25000);
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) socket.send('ping');
+    }, 25000);
   };
-  socket.onmessage = (event) => render(JSON.parse(event.data));
+  socket.onmessage = (event) => {
+    // Taken in on every frame, hidden or not: repeat frames leave out whatever
+    // did not change, so dropping one outright would lose it for good.
+    absorb(JSON.parse(event.data));
+    if (document.hidden) paintPending = true;
+    else paint();
+  };
   socket.onclose = () => {
+    clearInterval(pingTimer);
+    pingTimer = null;
     setTimeout(connect, reconnectDelay);
     reconnectDelay = Math.min(reconnectDelay * 2, 8000);
   };
 }
+
+// A background tab keeps its state current; it just has no reason to draw it.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && paintPending) { paintPending = false; paint(); }
+});
 
 /* --------------------------------------------------------------- rendering */
 
@@ -210,28 +276,43 @@ function connect() {
  * change while a progress bar ticks. Carry the last known values forward so a
  * delta frame renders exactly like a full one.
  */
-function render(state) {
+function absorb(state) {
   serverSettings = state.settings || {};
   if (serverSettings.schema) knownSchema = serverSettings.schema;
   else serverSettings.schema = knownSchema;
   if (state.detections) knownDetections = state.detections;
+  // Stamped by the server whenever a detection changes. An unchanged number is
+  // a promise that every card on screen is still correct.
+  if (state.detections_rev != null) knownDetectionsRev = state.detections_rev;
 
   serverNow = state.now || Date.now() / 1000;
-  renderCapabilities(serverSettings);
-  renderSettings(serverSettings.schema, serverSettings.values);
   downloadLimit = state.download_limit || 0;
   scanning = state.scanning || 0;
   cpuCount = state.cpus || 0;
   shed = state.shed || 0;
   pausedCount = state.paused || 0;
-  renderDetections(knownDetections);
   lastJobs = state.jobs || [];
+}
+
+function paint() {
+  renderCapabilities(serverSettings);
+  renderSettings(serverSettings.schema, serverSettings.values);
+  if (knownDetectionsRev !== paintedDetectionsRev) {
+    paintedDetectionsRev = knownDetectionsRev;
+    renderDetections(knownDetections);
+  }
   renderJobs(lastJobs);
 }
+
+/** Make the next paint rebuild the cards regardless of what the server's
+ *  revision says — for the times the UI changed and the server has not heard. */
+function invalidateDetections() { paintedDetectionsRev = null; }
 
 /* ---------------------------------------------------------------- settings */
 
 let settingsBuilt = false;
+/** The server values the form was last synced against. */
+let settingsSignature = null;
 /** Edits made but not yet saved: key -> value. Also shields those fields from
  *  being overwritten by the state broadcasts arriving 4x a second. */
 const pendingSettings = new Map();
@@ -240,7 +321,7 @@ const pendingSettings = new Map();
  * The form is generated from the server's schema, so a new setting appears here
  * automatically — no changes needed in this file.
  */
-function renderSettings(schema, values) {
+function renderSettings(schema, values, { force = false } = {}) {
   if (!schema || !values) return;
 
   if (!settingsBuilt) {
@@ -274,6 +355,7 @@ function renderSettings(schema, values) {
             ${knob.kind === 'lines' ? `
               <div class="filter-test">
                 <input type="text" id="filter-test-input" spellcheck="false"
+                       aria-label="Try these patterns against a title"
                        placeholder="Paste a real title here to see what these patterns do to it" />
                 <div class="filter-test-out" id="filter-test-out"></div>
               </div>` : ''}
@@ -290,6 +372,13 @@ function renderSettings(schema, values) {
     wireFilterTester();
     settingsBuilt = true;
   }
+
+  // The same values arrive several frames running; re-walking every input each
+  // time buys nothing. `force` is for the one case the values did not move but
+  // the boxes did — discarding unsaved edits.
+  const signature = JSON.stringify(values);
+  if (!force && signature === settingsSignature) return;
+  settingsSignature = signature;
 
   // Leave edited fields alone; everything else follows the server.
   $('#settings-form').querySelectorAll('[data-key]').forEach((input) => {
@@ -413,7 +502,7 @@ async function saveSettings() {
 
 function discardSettings() {
   pendingSettings.clear();
-  renderSettings(serverSettings.schema, serverSettings.values);
+  renderSettings(serverSettings.schema, serverSettings.values, { force: true });
   refreshSettingsButtons();
   refreshTitleBoxes();
 }
@@ -428,6 +517,11 @@ function flashSaved(message = 'Saved') {
 }
 
 function renderCapabilities(settings) {
+  const bar = $('#capabilities');
+  const key = `${settings.sniffer}|${settings.ffmpeg}|${settings.download_dir}`;
+  if (bar._key === key) return;
+  bar._key = key;
+
   const pills = [
     ['Browser capture', settings.sniffer],
     ['ffmpeg', settings.ffmpeg],
@@ -436,9 +530,7 @@ function renderCapabilities(settings) {
   pills.push(
     `<span class="pill" title="Where finished files are written — change it in Settings">` +
     `📁 ${esc(settings.download_dir || '')}</span>`);
-  const html = pills.join('');
-  const bar = $('#capabilities');
-  if (bar._html !== html) { bar._html = html; bar.innerHTML = html; }
+  bar.innerHTML = pills.join('');
 }
 
 function renderDetections(allDetections) {
@@ -459,36 +551,51 @@ function renderDetections(allDetections) {
   const withVideo = detections.filter((d) => d.status === 'ok').length;
   const without = detections.filter((d) => d.status === 'none').length;
   const busy = detections.filter((d) => d.status === 'queued' || d.status === 'running').length;
-  $('#detections-count').textContent = [
+  setText($('#detections-count'), [
     busy ? `${busy} scanning` : '',
     `${withVideo} with video`,
     without ? `${without} with none` : '',
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean).join(' · '));
+
+  // The line under the URL box narrates a scan in progress. Once nothing is
+  // scanning it is describing something that finished, so it goes.
+  if (scanTicking && !busy) setText($('#detect-status'), '');
+  scanTicking = busy > 0;
 
   const seen = new Set();
   detections
     .slice()
     .sort((a, b) => (b.detected_at || 0) - (a.detected_at || 0))
-    .forEach((detection) => {
+    .forEach((detection, index) => {
       seen.add(detection.url);
       const signature = `${detection.status}|${detection.detected_at}|${(detection.streams || []).length}`;
-      let card = container.querySelector(`[data-url="${CSS.escape(detection.url)}"]`);
+      let card = cardNodes.get(detection.url);
 
       if (!card || cardKeys.get(detection.url) !== signature) {
         const fresh = buildCard(detection);
-        if (card) card.replaceWith(fresh); else container.appendChild(fresh);
+        if (card) card.replaceWith(fresh);
+        cardNodes.set(detection.url, fresh);
         cardKeys.set(detection.url, signature);
         card = fresh;
+      }
+
+      // Put it where the sort says it goes. Appending instead meant a page that
+      // had just been scanned — the newest, so first in the order — landed at
+      // the bottom of the list and the sort above did nothing at all.
+      if (container.children[index] !== card) {
+        container.insertBefore(card, container.children[index] || null);
       }
 
       syncTitleBox(card, detection);
     });
 
-  container.querySelectorAll('[data-url]').forEach((node) => {
-    if (!seen.has(node.dataset.url)) {
-      cardKeys.delete(node.dataset.url);
-      node.remove();
-    }
+  cardNodes.forEach((node, url) => {
+    if (seen.has(url)) return;
+    node.remove();
+    cardNodes.delete(url);
+    cardKeys.delete(url);
+    // The card is gone for good; its edited title and selection go with it.
+    local.delete(url);
   });
 
   refreshBatchButton();
@@ -511,10 +618,8 @@ function syncTitleBox(card, detection) {
 
 /** Re-clean every untouched box — the filters themselves have changed. */
 function refreshTitleBoxes() {
-  const container = $('#detections');
-  if (!container) return;
   lastDetections.forEach((detection) => {
-    syncTitleBox(container.querySelector(`[data-url="${CSS.escape(detection.url)}"]`), detection);
+    syncTitleBox(cardNodes.get(detection.url), detection);
   });
 }
 
@@ -679,8 +784,11 @@ function removeCard(url) {
   local.delete(url);
   cardKeys.delete(url);
   justQueued.add(url);
-  const node = $('#detections').querySelector(`[data-url="${CSS.escape(url)}"]`);
-  if (node) node.remove();
+  const node = cardNodes.get(url);
+  if (node) { node.remove(); cardNodes.delete(url); }
+  // The counter above the list is now wrong; redraw even if the server's
+  // revision has not caught up with the removal yet.
+  invalidateDetections();
 }
 
 /**
@@ -779,15 +887,19 @@ function renderJobs(jobs) {
     ? ` · ${downloadLimit} at a time ${why} (of ${configured})` : '';
   const pausedNote = pausedCount
     ? ` · ${pausedCount} paused for a scan` : '';
-  $('#queue-count').textContent = jobs.length
-    ? `${jobs.length} total${active ? ` · ${active} active` : ''}${heldNote}${pausedNote}` : '';
+  setText($('#queue-count'), jobs.length
+    ? `${jobs.length} total${active ? ` · ${active} active` : ''}${heldNote}${pausedNote}` : '');
 
   if (!jobs.length) {
-    container.innerHTML = '<div class="empty">Nothing queued yet — detect a page above to get started.</div>';
+    // Already showing it: an idle queue must not rebuild this node on every
+    // one of the four state frames a second it keeps receiving.
+    if (!container.firstElementChild?.classList.contains('empty')) {
+      container.innerHTML = '<div class="empty">Nothing queued yet — detect a page above to get started.</div>';
+    }
     jobNodes.clear();
     return;
   }
-  if (container.querySelector('.empty')) container.innerHTML = '';
+  if (container.firstElementChild?.classList.contains('empty')) container.innerHTML = '';
 
   const seen = new Set();
   jobs.forEach((job) => {
@@ -860,7 +972,7 @@ function paintJob(node, job) {
     </div>
     <div class="job-actions">
       ${job.status === 'done' && fileHref
-        ? `<a class="tiny" href="${esc(fileHref)}" target="_blank" rel="noreferrer"><button class="tiny">Open</button></a>
+        ? `<a class="button-link" href="${esc(fileHref)}" target="_blank" rel="noreferrer">Open</a>
            <button class="tiny reveal">Show in folder</button>` : ''}
       ${job.status === 'running' || job.status === 'queued'
         ? '<button class="tiny cancel">Cancel</button>' : ''}
@@ -869,7 +981,8 @@ function paintJob(node, job) {
         ? '<button class="tiny retry">Retry now</button>' : ''}
       ${(job.status === 'error' || job.status === 'cancelled') && job.page_url
         ? '<button class="tiny redetect" title="Scan the page again and pick a stream">Back to detect</button>' : ''}
-      ${job.status !== 'running' ? '<button class="ghost tiny remove">✕</button>' : ''}
+      ${job.status !== 'running'
+        ? '<button class="ghost tiny remove" aria-label="Remove from the list" title="Remove from the list">✕</button>' : ''}
     </div>
     <div class="${barClass}"><span style="width:${width}%"></span></div>`;
 
@@ -956,7 +1069,7 @@ $('#reset-settings').addEventListener('click', async () => {
     const result = await api('/api/settings/reset', { method: 'POST' });
     pendingSettings.clear();
     serverSettings.values = result.values;
-    renderSettings(result.schema, result.values);
+    renderSettings(result.schema, result.values, { force: true });
     refreshSettingsButtons();
     flashSaved('Reset to defaults');
   } catch (error) {
@@ -974,6 +1087,9 @@ window.addEventListener('beforeunload', (event) => {
 $('#clear-detections').addEventListener('click', async () => {
   local.clear();
   cardKeys.clear();
+  // cardNodes is deliberately left alone — the next paint walks it to take the
+  // nodes back out of the DOM. Clearing it here would strand them on screen.
+  invalidateDetections();
   await api('/api/detections', { method: 'DELETE' }).catch((e) => toast(e.message, true));
 });
 

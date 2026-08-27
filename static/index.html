@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="description" content="Loads a page, watches what it streams, downloads it with ffmpeg." />
   <title>Dowser</title>
   <link rel="stylesheet" href="/static/style.css?v=__ASSET_VERSION__" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💧</text></svg>" />
@@ -22,9 +24,10 @@
     </div>
   </header>
 
-  <div id="restart-veil" class="veil" hidden>
+  <div id="restart-veil" class="veil" hidden role="alertdialog" aria-modal="true"
+       aria-labelledby="restart-veil-title" aria-describedby="restart-note">
     <div class="veil-card">
-      <h2>Restarting…</h2>
+      <h2 id="restart-veil-title">Restarting…</h2>
       <p id="restart-note">Waiting for Dowser to come back up.</p>
     </div>
   </div>
@@ -49,7 +52,7 @@
         <span class="spacer"></span>
         <button id="clear-detections" class="ghost">Clear results</button>
       </div>
-      <p class="status-line" id="detect-status"></p>
+      <p class="status-line" id="detect-status" role="status" aria-live="polite"></p>
     </section>
 
     <section class="panel settings-panel">
@@ -75,11 +78,22 @@
       <div class="panel-head">
         <h2>Detected pages</h2>
         <div class="panel-actions">
-          <span class="counter" id="detections-count"></span>
+          <span class="counter" id="detections-count" aria-live="polite"></span>
           <button id="download-all" class="primary" disabled>Download all</button>
         </div>
       </div>
       <div id="detections"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Downloads</h2>
+        <div class="panel-actions">
+          <span class="counter" id="queue-count" aria-live="polite"></span>
+          <button id="clear-finished" class="ghost">Clear finished</button>
+        </div>
+      </div>
+      <div id="queue"></div>
     </section>
 
     <section class="panel log-panel">
@@ -104,20 +118,9 @@
         <pre class="log-view" id="log-view">Loading…</pre>
       </details>
     </section>
-
-    <section class="panel">
-      <div class="panel-head">
-        <h2>Downloads</h2>
-        <div class="panel-actions">
-          <span class="counter" id="queue-count"></span>
-          <button id="clear-finished" class="ghost">Clear finished</button>
-        </div>
-      </div>
-      <div id="queue"></div>
-    </section>
   </main>
 
-  <div id="toast" class="toast" hidden></div>
+  <div id="toast" class="toast" hidden role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="/static/app.js?v=__ASSET_VERSION__"></script>
 </body>
 </html>

@@ -11,6 +11,7 @@
   --warn: #d29922;
   --error: #f85149;
   --radius: 10px;
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -37,6 +38,14 @@ button {
   transition: background .15s, border-color .15s, opacity .15s;
 }
 button:hover { background: #232b36; }
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 button:disabled { opacity: .5; cursor: not-allowed; }
 button.primary { background: var(--accent); border-color: var(--accent); font-weight: 600; }
 button.primary:hover { background: var(--accent-hover); }
@@ -266,13 +275,13 @@ main {
 /* --- settings ------------------------------------------------------------- */
 
 .settings-panel { padding: 0; }
-.settings-panel summary {
+.panel summary {
   list-style: none;
   cursor: pointer;
-  padding: 16px 18px;
   user-select: none;
 }
-.settings-panel summary::-webkit-details-marker { display: none; }
+.panel summary::-webkit-details-marker { display: none; }
+.settings-panel summary { padding: 16px 18px; }
 .summary-row { display: flex; align-items: center; gap: 10px; }
 .summary-row::before {
   content: "▸";
@@ -281,7 +290,7 @@ main {
   display: inline-block;
 }
 details[open] .summary-row::before { transform: rotate(90deg); }
-.settings-panel summary:hover .counter { color: var(--text); }
+.panel summary:hover .counter { color: var(--text); }
 
 #settings-form { padding: 0 18px; }
 .settings-group + .settings-group { margin-top: 18px; }
@@ -419,6 +428,7 @@ details[open] .summary-row::before { transform: rotate(90deg); }
 .bar.indeterminate > span {
   width: 35% !important;
   animation: slide 1.3s ease-in-out infinite;
+  will-change: transform;
 }
 @keyframes slide {
   0% { transform: translateX(-100%); }
@@ -457,8 +467,21 @@ details[open] .summary-row::before { transform: rotate(90deg); }
   .logo { font-size: 22px; }
   h1 { font-size: 17px; }
   .tagline { display: none; }
-  .pills { width: 100%; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
+  /* The pills carry a full download path, which is wider than a phone. They
+     were told to scroll, but a flex item defaults to min-width:auto — so the
+     row refused to shrink below its content and pushed the whole page sideways
+     instead. Letting both of them shrink is what makes the overflow scroll. */
+  .topbar-right { width: 100%; min-width: 0; }
+  .pills {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    padding-bottom: 2px;
+  }
   .pill { white-space: nowrap; flex: none; max-width: 62vw; overflow: hidden; text-overflow: ellipsis; }
+  #restart { flex: none; }
 
   /* Inputs: full width, and 16px so focusing does not zoom the viewport. */
   input[type="text"], textarea, .setting-control input, .path-input, .lines-input {
@@ -566,3 +589,19 @@ details[open] .summary-row::before { transform: rotate(90deg); }
   font-size: 12.5px;
 }
 .button-link:hover { color: var(--text); background: var(--panel-2); }
+
+/* --- reduced motion --------------------------------------------------------
+   Every animation here decorates information that is already on the page, so
+   honouring the preference costs nothing. The indeterminate bar loses its
+   slide, and keeps its stripe: the row still reads as "running, no percentage
+   yet" rather than as a bar stuck at zero. */
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .bar.indeterminate > span { opacity: .55; }
+}
