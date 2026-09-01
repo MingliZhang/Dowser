@@ -149,6 +149,34 @@ const finalStem = (title) => derive(title).stem;
  */
 const cleanTitle = (title) => derive(title).clean;
 
+/** Mirrors _EDGE_JUNK in app/naming.py — brackets deliberately left in. */
+const EDGE_JUNK = /^[\s\t\-\u2013\u2014_\u00b7\u2022|,:;~]+|[\s\t\-\u2013\u2014_\u00b7\u2022|,:;~]+$/g;
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Mirrors strip_subfolder in app/naming.py: the folder's own name comes back
+ * out of the titles saved inside it, and a segment that would leave nothing
+ * behind is kept. Applied outside derive() because that cache is keyed on the
+ * title alone, and two batches can strip different names from the same title.
+ */
+function stripSubfolder(title, subfolder) {
+  let text = title || '';
+  if (!text || !subfolder) return text;
+  for (const part of String(subfolder).split(/[/\\]/)) {
+    const segment = part.trim();
+    if (!segment || segment === '.' || segment === '..') continue;
+    const cut = text.replace(new RegExp(escapeRegex(segment), 'gi'), ' ')
+      .replace(/\s+/g, ' ').replace(EDGE_JUNK, '');
+    if (cut) text = cut;
+  }
+  return text;
+}
+
+/** What belongs in a card's name box: cleaned, then de-foldered if asked. */
+const boxTitle = (detection) => (detection.strip_subfolder
+  ? stripSubfolder(cleanTitle(detection.title), detection.subfolder)
+  : cleanTitle(detection.title));
+
 let toastTimer;
 function toast(message, bad = false) {
   const el = $('#toast');
@@ -208,7 +236,7 @@ function localFor(url, detection) {
   let entry = local.get(url);
   // Cleaned as soon as the scan lands, so what sits in the box is what the
   // file will be called — no waiting for the download to start to find out.
-  const cleaned = cleanTitle(detection.title);
+  const cleaned = boxTitle(detection);
   if (!entry) {
     entry = {
       title: cleaned,
@@ -638,12 +666,15 @@ function buildCard(detection) {
   card.innerHTML = `
     <div class="card-head">
       <div class="card-title">
-        <input type="text" class="title-input" value="${esc(state.title || cleanTitle(detection.title))}"
+        <input type="text" class="title-input" value="${esc(state.title || boxTitle(detection))}"
                placeholder="File name (from the page title)" />
         <a class="card-url" href="${esc(detection.url)}" target="_blank" rel="noreferrer">${esc(detection.url)}</a>
       </div>
       ${detection.subfolder
-        ? `<span class="tag folder" title="Saves into this subfolder">📁 ${esc(detection.subfolder)}</span>` : ''}
+        ? `<span class="tag folder" title="${detection.strip_subfolder
+            ? 'Saves into this subfolder, with its name taken out of the file names'
+            : 'Saves into this subfolder'}">📁 ${esc(detection.subfolder)}${
+            detection.strip_subfolder ? ' <span class="strip-mark">−name</span>' : ''}</span>` : ''}
       <span class="badge ${detection.status}">${badges[detection.status] || detection.status}</span>
     </div>
     ${streams.length ? `
@@ -766,7 +797,12 @@ function wireCard(card, detection, state) {
 
   card.querySelector('.rescan').addEventListener('click', () => {
     local.delete(detection.url);
-    startDetection([detection.url]);
+    // Keep this card's own folder settings: the boxes at the top were emptied
+    // when its batch was submitted, and may since describe a different batch.
+    startDetection([detection.url], {
+      subfolder: detection.subfolder || null,
+      strip: Boolean(detection.strip_subfolder),
+    });
   });
 
   card.querySelector('.dismiss').addEventListener('click', async () => {
@@ -809,6 +845,7 @@ async function queueDetection(detection) {
       title: state.title || detection.title || detection.url,
       // Captured when this batch was submitted, not read from the box now.
       subfolder: detection.subfolder || null,
+      strip_subfolder: Boolean(detection.strip_subfolder),
       items: chosen.map((stream) => ({ stream })),
     }),
   });
@@ -1020,16 +1057,21 @@ function paintJob(node, job) {
  * box is emptied on submit; the subfolder travels with the batch because it is
  * needed later, at the download stage.
  */
-async function startDetection(urls, { clearInputs = false } = {}) {
+async function startDetection(urls, { clearInputs = false, subfolder, strip } = {}) {
   const quick = $('#quick').checked;
-  const subfolder = $('#subfolder').value.trim() || null;
+  // A rescan passes the folder settings its card was detected with; a fresh
+  // batch reads the boxes, which are still full at that point.
+  const folder = subfolder === undefined ? ($('#subfolder').value.trim() || null) : subfolder;
+  const stripFolder = strip === undefined ? $('#strip-subfolder').checked : strip;
   const button = $('#detect');
   button.disabled = true;
   $('#detect-status').textContent = `Scanning ${urls.length} page${urls.length > 1 ? 's' : ''}…`;
   try {
     await api('/api/detect', {
       method: 'POST',
-      body: JSON.stringify({ urls, quick, subfolder }),
+      body: JSON.stringify({
+        urls, quick, subfolder: folder, strip_subfolder: Boolean(folder) && Boolean(stripFolder),
+      }),
     });
     if (clearInputs) {
       $('#urls').value = '';
@@ -1055,6 +1097,15 @@ $('#detect').addEventListener('click', () => {
 $('#urls').addEventListener('keydown', (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') $('#detect').click();
 });
+
+/** The strip toggle says nothing while there is no folder name to take out. */
+function refreshStripToggle() {
+  const named = Boolean($('#subfolder').value.trim());
+  $('#strip-subfolder').disabled = !named;
+  $('#strip-subfolder-label').classList.toggle('inert', !named);
+}
+$('#subfolder').addEventListener('input', refreshStripToggle);
+refreshStripToggle();
 
 $('#clear-finished').addEventListener('click', () =>
   api('/api/queue/clear', { method: 'POST' }).catch((e) => toast(e.message, true)));

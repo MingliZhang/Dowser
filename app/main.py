@@ -143,6 +143,8 @@ class DetectBatch(BaseModel):
     quick: bool = False
     #: Travels with the batch, since the input box is cleared on submit.
     subfolder: str | None = None
+    #: Take that name back out of the file names saved inside the folder.
+    strip_subfolder: bool = False
 
 
 class RevealRequest(BaseModel):
@@ -353,7 +355,12 @@ async def detect(payload: DetectBatch) -> dict:
     urls = [u for u in payload.urls if u.strip()]
     if not urls:
         raise HTTPException(status_code=400, detail="No URLs given")
-    accepted = queue.start_detection(urls, quick=payload.quick, subfolder=payload.subfolder)
+    accepted = queue.start_detection(
+        urls,
+        quick=payload.quick,
+        subfolder=payload.subfolder,
+        strip_subfolder=payload.strip_subfolder,
+    )
     return {"accepted": accepted}
 
 
@@ -366,6 +373,7 @@ async def download(payload: DownloadRequest) -> dict:
         title=payload.title,
         items=payload.items,
         subfolder=payload.subfolder,
+        strip_subfolder=payload.strip_subfolder,
     )
     return {"queued": [job.id for job in jobs]}
 
@@ -392,7 +400,11 @@ async def redetect(job_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Job not found")
     if not job.page_url:
         raise HTTPException(status_code=409, detail="This job has no page to re-scan")
-    queue.start_detection([job.page_url], subfolder=queue._subfolder_of(job))  # noqa: SLF001
+    queue.start_detection(  # noqa: SLF001
+        [job.page_url],
+        subfolder=queue._subfolder_of(job),
+        strip_subfolder=job.strip_subfolder,
+    )
     queue.remove(job_id)
     return {"ok": True, "url": job.page_url}
 

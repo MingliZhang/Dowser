@@ -116,6 +116,9 @@ class Job(BaseModel):
     retry_count: int = 0
     #: When the queue should pick this job back up after a failure.
     retry_at: float | None = None
+    #: Whether the subfolder's name was taken out of this file's name. Kept so
+    #: a page sent back to detection comes back named the same way.
+    strip_subfolder: bool = False
 
     def public(self) -> dict[str, Any]:
         data = self.model_dump(mode="json")
@@ -146,3 +149,5 @@ class DownloadRequest(BaseModel):
     title: str
     items: list[DownloadItem]
     subfolder: str | None = None
+    #: Drop the subfolder's own name from the file names inside it.
+    strip_subfolder: bool = False

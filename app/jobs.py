@@ -319,11 +319,13 @@ class QueueManager:
         title: str,
         items: list[DownloadItem],
         subfolder: str | None = None,
+        strip_subfolder: bool = False,
     ) -> list[Job]:
         """Queue every selected stream from one page, numbered if there are several."""
-        stem = naming.sanitize(
-            naming.apply_filters(title, runtime.title_filters), strip_site_suffix=True
-        )
+        cleaned = naming.apply_filters(title, runtime.title_filters)
+        if strip_subfolder:
+            cleaned = naming.strip_subfolder(cleaned, subfolder)
+        stem = naming.sanitize(cleaned, strip_site_suffix=True)
         folder = naming.safe_subfolder(subfolder)
         created: list[Job] = []
 
@@ -337,6 +339,7 @@ class QueueManager:
                 page_title=title,
                 filename=filename,
                 stream=item.stream,
+                strip_subfolder=strip_subfolder,
             )
             job.stream.page_url = job.stream.page_url or page_url
             self.jobs[job.id] = job
@@ -349,7 +352,11 @@ class QueueManager:
     # --- detection -----------------------------------------------------------
 
     def start_detection(
-        self, urls: list[str], quick: bool = False, subfolder: str | None = None
+        self,
+        urls: list[str],
+        quick: bool = False,
+        subfolder: str | None = None,
+        strip_subfolder: bool = False,
     ) -> list[str]:
         """Queue a detection pass for each URL; results stream over the socket."""
         accepted: list[str] = []
@@ -371,6 +378,9 @@ class QueueManager:
                 # Carried from the input box, which is cleared on submit, so it
                 # is still known when this card reaches the download stage.
                 "subfolder": (subfolder or "").strip(),
+                # Whether that name should come back out of the file names it
+                # would otherwise be repeated in.
+                "strip_subfolder": bool(strip_subfolder),
                 "detected_at": time.time(),
             }
             accepted.append(url)
@@ -695,7 +705,11 @@ class QueueManager:
         if existing in {"queued", "running"}:
             return  # already on its way back
         job.message = f"{job.message}; scanning the page again for fresh links"
-        self.start_detection([job.page_url], subfolder=self._subfolder_of(job))
+        self.start_detection(
+            [job.page_url],
+            subfolder=self._subfolder_of(job),
+            strip_subfolder=job.strip_subfolder,
+        )
 
     @staticmethod
     def _subfolder_of(job: Job) -> str:

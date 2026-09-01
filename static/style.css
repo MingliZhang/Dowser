@@ -179,6 +179,9 @@ main {
 .checkbox { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13.5px; }
 .subfolder { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13.5px; }
 .subfolder input { width: 170px; }
+/* Nothing to strip until the box beside it has a name in it. */
+.strip-subfolder.inert { opacity: .45; }
+.strip-subfolder.inert input { cursor: not-allowed; }
 .status-line { margin: 10px 0 0; color: var(--muted); font-size: 13px; min-height: 18px; }
 
 /* --- detection cards ------------------------------------------------------ */
@@ -253,6 +256,8 @@ main {
 .tag.file { color: #7ee787; }
 .tag.subtitle { color: var(--warn); }
 .tag.folder { text-transform: none; letter-spacing: 0; align-self: center; }
+/* Says the folder's name is coming out of the files saved inside it. */
+.strip-mark { opacity: .7; }
 .stream-grow { flex: 1; min-width: 0; }
 
 .card-foot {

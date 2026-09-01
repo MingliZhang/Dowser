@@ -130,6 +130,37 @@ def unique_path(directory: Path, stem: str, extension: str) -> Path:
     raise FileExistsError(f"could not find a free filename for {stem}{ext}")
 
 
+#: Left behind when a name is lifted out of a title: the " - ", ": " or "_"
+#: that used to join it to the rest. Brackets are not in here — "Avengers
+#: (2012)" should keep its parentheses once the name in front of them is gone.
+_EDGE_JUNK = " \t-\u2013\u2014_\u00b7\u2022|,:;~"
+
+
+def strip_subfolder(title: str, subfolder: str | None) -> str:
+    """Take the subfolder's own name back out of a title.
+
+    A batch saved into "Avengers" is usually "Avengers 1", "Avengers 2"..., and
+    repeating the folder inside every file in it is noise: "Avengers/1.mkv"
+    says the same thing. Every path segment is removed wherever it appears,
+    then the separator it leaves stranded is trimmed off the ends.
+
+    A segment that would empty the title is left alone — "1.mkv" beats
+    "Avengers 1.mkv", but only while something is left to call the file.
+    """
+    text = title or ""
+    if not text or not subfolder:
+        return text
+    for part in Path(subfolder).parts:
+        segment = part.strip()
+        if not segment or segment in {".", ".."}:
+            continue
+        cut = re.sub(re.escape(segment), " ", text, flags=re.IGNORECASE)
+        cut = _WHITESPACE.sub(" ", cut).strip(_EDGE_JUNK)
+        if cut:
+            text = cut
+    return text
+
+
 def safe_subfolder(name: str | None) -> str:
     """A single sanitized path segment — never escapes the download root."""
     if not name:
