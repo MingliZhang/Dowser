@@ -74,6 +74,14 @@ The two pieces that make a captured URL actually downloadable:
 - **Segments are filtered.** A playing HLS stream fires hundreds of `.ts`/`.m4s`
   requests. Anything segment-shaped — or sitting under a directory belonging to a
   manifest we already captured — is counted but never offered as its own video.
+- **One video, one download.** Sites often serve the same video several ways at
+  once: an H.264 ladder beside HEVC or AV1, a WebM beside an MP4, a plain file
+  beside the HLS stream. Captures whose lengths match (within 1.5s or 1%, for
+  videos over 30s and of the same shape) are treated as one video. Every
+  encoding stays listed, but only the best is pre-selected: highest resolution,
+  then high frame rate, then the highest bitrate — the encode that threw away
+  the least. Plain files are probed with `ffprobe` during detection so they
+  have a resolution, codecs and length to compare.
 
 ### Download engines
 
@@ -238,6 +246,16 @@ python3 -m venv .venv
 .venv/bin/python -m app.main
 ```
 </details>
+
+### Tests
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+Tests that need real media generate it with `ffmpeg` and are skipped when it is
+not on PATH. Nothing touches your real download folder or settings.
 
 ### Docker
 

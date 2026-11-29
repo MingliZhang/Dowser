@@ -65,7 +65,16 @@ class Stream(BaseModel):
 
     @property
     def sort_key(self) -> tuple:
-        return (self.height or 0, self.bitrate or 0, self.width or 0)
+        """Best first: most pixels, then smoother motion, then the most data.
+
+        Frame rate counts only as "high" (≥45) or not, because manifests often
+        omit it — an unlabelled 30fps rendition must not lose to a labelled one
+        on that alone. At equal resolution the higher bitrate wins: of two
+        encodings of the same picture it is the one that threw less away, and
+        the one closest to the source.
+        """
+        high_fps = 1 if (self.fps or 0) >= 45 else 0
+        return (self.height or 0, high_fps, self.bitrate or 0, self.width or 0)
 
 
 class DetectResult(BaseModel):

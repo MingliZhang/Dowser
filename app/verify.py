@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import probe as probe_mod
 from .config import settings
 from .models import Job
 from .settings_store import runtime
@@ -109,24 +109,7 @@ async def check(job: Job, path: Path) -> Result:
 
 
 async def _ffprobe(path: Path) -> dict | None:
-    if not shutil.which(settings.ffprobe):
-        return None
-    cmd = [
-        settings.ffprobe, "-v", "error", "-print_format", "json",
-        "-show_format", "-show_streams", str(path),
-    ]
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-        )
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=120)
-    except (TimeoutError, asyncio.TimeoutError, OSError):
-        return None
-    if process.returncode != 0:
-        return None
-    with contextlib.suppress(json.JSONDecodeError, ValueError):
-        return json.loads(stdout or b"{}")
-    return None
+    return await probe_mod.ffprobe(str(path), timeout=120)
 
 
 async def _deep_check(path: Path) -> str | None:
@@ -145,8 +128,18 @@ async def _deep_check(path: Path) -> str | None:
         process = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
         )
+    except OSError:
+        return None
+    try:
         _, stderr = await asyncio.wait_for(process.communicate(), timeout=1800)
-    except (TimeoutError, asyncio.TimeoutError, OSError):
+    except (TimeoutError, asyncio.TimeoutError):
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        # communicate, not wait: it also drains the pipes to EOF, so their
+        # transports close now rather than whenever they are collected. Bounded,
+        # because a grandchild still holding the pipe would keep it open.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(process.communicate(), timeout=5)
         return None  # inconclusive rather than a failure
 
     complaints = (stderr or b"").decode("utf-8", "replace").strip()

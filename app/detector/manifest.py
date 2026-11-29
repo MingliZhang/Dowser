@@ -236,12 +236,41 @@ async def inspect(url: str, kind: str, headers: dict[str, str]) -> ManifestInfo:
     # and makes one redirected manifest look like two unrelated videos.
     if kind == "hls":
         info = parse_hls(text, final_url)
+        if not info.is_media_playlist and not info.error:
+            await _fill_from_variant(info, headers)
     elif kind == "dash":
         info = parse_dash(text, final_url)
     else:
         return ManifestInfo(variants=[], error=f"no parser for {kind}")
     info.resolved_url = final_url
     return info
+
+
+async def _fill_from_variant(info: ManifestInfo, headers: dict[str, str]) -> None:
+    """Learn a master playlist's length and liveness from one of its variants.
+
+    A master only lists renditions; how long the video runs, and whether it is
+    live at all, is written in the media playlists underneath. One of them is
+    enough — every rendition of a video has the same timeline. Knowing the
+    length is what lets a second encoding of the same video be recognised as
+    such, gives the download a real percentage, and gives verification a
+    length to hold the finished file to.
+
+    Best effort: a variant that will not load leaves the master as it was.
+    """
+    variant = next((v for v in info.variants if v.kind == "video"), None)
+    if variant is None:
+        return
+    try:
+        text, final_url = await fetch_text(variant.url, headers)
+    except Exception:  # noqa: BLE001 - detection must survive any failure
+        return
+    media = parse_hls(text, final_url)
+    if media.is_media_playlist:
+        # A live playlist's segments add up to its sliding window, not to a
+        # length — reporting that would cap the progress bar at the window.
+        info.duration = None if media.is_live else media.duration
+        info.is_live = media.is_live
 
 
 def _int(value: str | None) -> int | None:

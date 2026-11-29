@@ -5,6 +5,7 @@ import asyncio
 import posixpath
 from urllib.parse import unquote, urlparse
 
+from .. import probe as probe_mod
 from ..config import settings
 from ..models import DetectResult, Stream
 from . import manifest as manifest_mod
@@ -20,6 +21,26 @@ from .classify import (
 from .sniffer import sniff
 
 MAX_STREAMS = 40
+
+#: Two encodings of one video agree on its length to within the larger of
+#: these, whatever their codecs. Packagers round to a frame or a segment
+#: boundary, so exact equality is too strict; a percent is far tighter than the
+#: gap between two different videos.
+SAME_LENGTH_SECONDS = 1.5
+SAME_LENGTH_FRACTION = 0.01
+#: Below this a matching length proves nothing. Ads, bumpers and clips are cut
+#: to round lengths, and two unrelated 15-second spots would otherwise merge.
+MIN_MATCH_DURATION = 30.0
+#: Widths over heights may differ by this share and still be the same picture.
+#: A vertical crop of a video is a different thing to download, not a duplicate.
+ASPECT_TOLERANCE = 0.03
+
+#: How long a detection-time ffprobe may take. Only the header is read, so a
+#: probe that has not answered by now is waiting on a slow server, and the
+#: stream is still offered — just without its details.
+FILE_PROBE_TIMEOUT = 10
+#: Probes in flight at once per scan. Each one is a connection to the CDN.
+FILE_PROBE_CONCURRENCY = 4
 
 
 async def detect(url: str, quick: bool = False, allow_fallback: bool = True) -> DetectResult:
@@ -93,6 +114,7 @@ async def detect(url: str, quick: bool = False, allow_fallback: bool = True) -> 
             streams.extend(capture_streams)
 
         streams = _merge_duplicate_groups(_drop_covered_variants(streams), notes)
+        streams = _merge_equivalent_encodings(streams, notes)
 
         if not streams and result.segment_count:
             notes.append(
@@ -185,20 +207,22 @@ async def _streams_from_capture(capture: Captured, notes: list[str]) -> list[Str
         if capture.size is not None and capture.size < MIN_FILE_BYTES:
             return []
         name = posixpath.basename(urlparse(capture.url).path) or "media"
+        stream = Stream(
+            url=capture.url,
+            kind="file",
+            engine="ffmpeg",
+            container=guess_container("file", capture.url),
+            filesize=capture.size,
+            headers=capture.headers,
+        )
+        await _describe_file(stream)
         label = name if len(name) <= 48 else name[:45] + "..."
         if capture.size:
             label += f" ({_human_size(capture.size)})"
-        return [
-            Stream(
-                url=capture.url,
-                kind="file",
-                engine="ffmpeg",
-                label=label,
-                container=guess_container("file", capture.url),
-                filesize=capture.size,
-                headers=capture.headers,
-            )
-        ]
+        if stream.height:
+            label = f"{stream.height}p · {label}"
+        stream.label = label
+        return [stream]
 
     return []
 
@@ -325,6 +349,73 @@ def _variant_label(variant, base: str, is_live: bool) -> str:
     if is_live:
         parts.append("live")
     return " · ".join(parts)
+
+
+_probe_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+
+def _probe_semaphore() -> asyncio.Semaphore:
+    """One semaphore per event loop — a semaphore must not outlive its loop."""
+    global _probe_slots
+    loop = asyncio.get_running_loop()
+    if _probe_slots is None or _probe_slots[0] is not loop:
+        _probe_slots = (loop, asyncio.Semaphore(FILE_PROBE_CONCURRENCY))
+    return _probe_slots[1]
+
+
+async def _describe_file(stream: Stream) -> None:
+    """Fill in what a plain media file is: resolution, codecs, bitrate, length.
+
+    A manifest describes its renditions; a bare .mp4 says nothing beyond its
+    byte count. Without this, two files of the same video in different codecs
+    are indistinguishable from two different videos, and there is nothing to
+    rank them by. ffprobe reads the header only, using the captured headers.
+
+    Best effort: without ffprobe, or with a server that will not answer, the
+    stream is offered exactly as before.
+    """
+    if not probe_mod.available():
+        return
+    async with _probe_semaphore():
+        payload = await probe_mod.ffprobe(
+            stream.url, stream.headers, timeout=FILE_PROBE_TIMEOUT
+        )
+    if not payload:
+        return
+    apply_probe(stream, payload)
+
+
+def apply_probe(stream: Stream, payload: dict) -> None:
+    """Copy ffprobe's answer onto a stream, keeping anything already known."""
+    fmt = payload.get("format") or {}
+    entries = payload.get("streams") or []
+    video = next(
+        (
+            e for e in entries
+            if e.get("codec_type") == "video"
+            # Cover art is a one-frame "video" stream in an audio file.
+            and not (e.get("disposition") or {}).get("attached_pic")
+        ),
+        None,
+    )
+    audio = next((e for e in entries if e.get("codec_type") == "audio"), None)
+
+    stream.duration = stream.duration or probe_mod.positive_float(fmt.get("duration"))
+    if video:
+        stream.width = stream.width or video.get("width") or None
+        stream.height = stream.height or video.get("height") or None
+        stream.fps = stream.fps or probe_mod.frame_rate(
+            video.get("avg_frame_rate") or video.get("r_frame_rate")
+        )
+    codecs = [e.get("codec_name") for e in (video, audio) if e and e.get("codec_name")]
+    if codecs and not stream.codecs:
+        stream.codecs = ", ".join(codecs)
+
+    if not stream.bitrate:
+        bitrate = probe_mod.positive_float(fmt.get("bit_rate"))
+        if not bitrate and stream.filesize and stream.duration:
+            bitrate = stream.filesize * 8 / stream.duration
+        stream.bitrate = int(bitrate) if bitrate else None
 
 
 def _drop_stream_members(captures: list[Captured]) -> list[Captured]:
@@ -501,6 +592,75 @@ def _merge_duplicate_groups(streams: list[Stream], notes: list[str]) -> list[Str
             "video under more than one URL."
         )
     return kept
+
+
+def _same_length(a: float, b: float) -> bool:
+    allowance = max(SAME_LENGTH_SECONDS, max(a, b) * SAME_LENGTH_FRACTION)
+    return abs(a - b) <= allowance
+
+
+def _same_shape(a: float | None, b: float | None) -> bool:
+    if a is None or b is None:
+        return True  # unknown is not evidence against
+    return abs(a - b) / max(a, b) <= ASPECT_TOLERANCE
+
+
+def _merge_equivalent_encodings(streams: list[Stream], notes: list[str]) -> list[Stream]:
+    """Fold separate encodings of one video into a single group.
+
+    Sites routinely serve one video several ways at once — an H.264 ladder for
+    compatibility alongside HEVC or AV1, a WebM beside an MP4, a progressive
+    download beside the HLS stream. None of these share a URL or a byte, so
+    _merge_duplicate_groups rightly cannot see that they are related, and each
+    lands as its own video. "Best of each video" then downloads every one.
+
+    The evidence used here is the one thing every encoding of a video has in
+    common: how long it runs. Lengths are known to well under a second, and two
+    different videos on one page matching that closely — while also being long
+    enough not to be stock-length clips, and the same shape — is rare enough
+    that the occasional wrong merge is the better trade. A wrong merge costs
+    little anyway: nothing is removed. Every encoding stays listed and can be
+    ticked by hand; only the pre-selection changes, to the best of them.
+
+    Clusters are built against their first member rather than chained, so
+    three videos each a second longer than the last cannot fold into one.
+    """
+    members: dict[str, list[Stream]] = {}
+    for stream in streams:
+        if stream.kind != "subtitle":
+            members.setdefault(stream.group, []).append(stream)
+
+    clusters: list[tuple[str, float, float | None]] = []
+    rename: dict[str, str] = {}
+    for group, group_streams in members.items():
+        if any(s.is_live for s in group_streams):
+            continue  # a live stream has no length to compare
+        durations = [s.duration for s in group_streams if s.duration]
+        if not durations or max(durations) < MIN_MATCH_DURATION:
+            continue
+        duration = max(durations)
+        best = max(group_streams, key=lambda s: s.sort_key)
+        aspect = best.width / best.height if best.width and best.height else None
+
+        for root, root_duration, root_aspect in clusters:
+            if _same_length(duration, root_duration) and _same_shape(aspect, root_aspect):
+                rename[group] = root
+                break
+        else:
+            clusters.append((group, duration, aspect))
+
+    if not rename:
+        return streams
+    for stream in streams:
+        stream.group = rename.get(stream.group, stream.group)
+
+    folded = len(rename)
+    notes.append(
+        f"Found {folded} more encoding{'s' if folded != 1 else ''} of an "
+        "already-listed video (same length, different format or codec). They "
+        "are listed as alternatives; the highest-quality one is pre-selected."
+    )
+    return streams
 
 
 def _finalize(streams: list[Stream]) -> list[Stream]:

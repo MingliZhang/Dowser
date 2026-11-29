@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import re
 import shutil
@@ -23,6 +22,7 @@ from pathlib import Path
 import httpx
 
 from . import logs
+from . import probe as probe_mod
 from .config import settings
 from .models import Job, Stream
 from .settings_store import runtime, temp_dir
@@ -172,11 +172,7 @@ async def _run_http(job: Job, temp_path: Path, on_progress: ProgressFn) -> Path:
 
 
 def _input_args(url: str, headers: dict[str, str]) -> list[str]:
-    clean = _clean_headers(headers)
-    user_agent = clean.pop("User-Agent", settings.user_agent)
-    args = ["-user_agent", user_agent]
-    if header_blob := "".join(f"{k}: {v}\r\n" for k, v in clean.items()):
-        args += ["-headers", header_blob]
+    args = probe_mod.header_args(headers)
     low = url.lower()
     if low.startswith(("rtsp://", "rtsps://", "rtspu://")):
         # UDP rarely survives a home NAT; TCP is the reliable default here.
@@ -219,8 +215,18 @@ def _build_ffmpeg_command(
         # makes the whole download fail on any stream whose audio is not AAC
         # (Opus and Vorbis are rejected outright).
         cmd += ["-movflags", "+faststart"]
+        if _is_hevc(stream.codecs):
+            # ffmpeg tags copied HEVC as hev1, which Apple's players (QuickTime,
+            # Safari, iOS) refuse to open. hvc1 is the same bitstream under the
+            # tag every player accepts.
+            cmd += ["-tag:v", "hvc1"]
     cmd += ["-progress", "pipe:1", "-nostats", str(output)]
     return cmd
+
+
+def _is_hevc(codecs: str | None) -> bool:
+    text = (codecs or "").lower()
+    return any(tag in text for tag in ("hvc1", "hev1", "hevc", "h265", "h.265"))
 
 
 async def _run_ffmpeg(job: Job, temp_path: Path, on_progress: ProgressFn) -> Path:
@@ -358,31 +364,14 @@ async def _probe(stream: Stream, url: str | None = None) -> dict:
     optional — a probe that fails leaves the caller on its previous defaults
     rather than failing the download.
     """
-    if not shutil.which(settings.ffprobe):
-        return {}
-    clean = _clean_headers(stream.headers)
-    user_agent = clean.pop("User-Agent", settings.user_agent)
-    cmd = [
-        settings.ffprobe, "-v", "quiet", "-print_format", "json",
-        "-show_format", "-show_streams", "-select_streams", "a:0",
-        "-user_agent", user_agent,
-    ]
-    if header_blob := "".join(f"{k}: {v}\r\n" for k, v in clean.items()):
-        cmd += ["-headers", header_blob]
-    cmd += ["-i", url or stream.url]
-
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-        )
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=PROBE_TIMEOUT)
-        payload = json.loads(stdout or b"{}")
-    except (TimeoutError, ValueError, json.JSONDecodeError, OSError):
+    payload = await probe_mod.ffprobe(
+        url or stream.url, stream.headers, timeout=PROBE_TIMEOUT, select_streams="a:0"
+    )
+    if not payload:
         return {}
 
     result: dict = {}
-    with contextlib.suppress(TypeError, ValueError):
-        result["duration"] = float(payload.get("format", {}).get("duration") or 0) or None
+    result["duration"] = probe_mod.positive_float((payload.get("format") or {}).get("duration"))
     # -select_streams a:0 means this list holds the first audio track, if any.
     # A video-only stream leaves the codec unset, which is not an error.
     for entry in payload.get("streams") or []:
@@ -520,13 +509,7 @@ async def _drain(stream, sink: list[str], keep: int = 12) -> None:
             del sink[:-keep]
 
 
-def _clean_headers(headers: dict[str, str]) -> dict[str, str]:
-    """Strip CR/LF so header values cannot inject extra headers into ffmpeg."""
-    return {
-        k.strip(): re.sub(r"[\r\n]", "", v).strip()
-        for k, v in (headers or {}).items()
-        if k and v
-    }
+_clean_headers = probe_mod.clean_headers
 
 
 def _cleanup(path: Path) -> None:

@@ -720,6 +720,11 @@ function streamRow(stream) {
   const meta = [];
   if (stream.width && stream.height) meta.push(`${stream.width}×${stream.height}`);
   if (stream.codecs) meta.push(stream.codecs);
+  // Manifest labels already carry it; probed files and DASH need it shown, as
+  // it is what separates two encodings of one video at the same resolution.
+  if (stream.bitrate && !/Mbps/.test(stream.label || '')) {
+    meta.push(`${(stream.bitrate / 1e6).toFixed(1)} Mbps`);
+  }
   if (stream.duration) meta.push(clock(stream.duration));
   if (stream.filesize) meta.push(humanSize(stream.filesize));
   if (stream.audio_url) meta.push('+ separate audio');
